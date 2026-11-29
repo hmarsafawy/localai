@@ -41,6 +41,7 @@ from services.llama_runtime import (
     _Verification,
     backend_preferences,
     match_gpu_device,
+    missing_library_hint,
     parse_build_name,
     parse_device_free_memory,
     parse_list_devices,
@@ -1154,6 +1155,46 @@ def test_a_failure_message_keeps_its_end_where_the_cause_is(
     assert result.verified is False
     assert "exit code 127" in result.error
     assert "libgomp.so.1: cannot open shared object file" in result.error
+    assert result.error.endswith(
+        "No such file or directory. This machine is missing libgomp.so.1: "
+        "install libgomp1 (Debian, Ubuntu) or libgomp (Fedora, RHEL)."
+    )
+
+
+# What b12359's ubuntu-x64 build printed for --version and --list-devices on
+# Ubuntu 24.04 without libgomp1, apart from the path.
+_NO_LIBGOMP = (
+    "/opt/llama-b12359/llama-server: error while loading shared libraries: "
+    "libgomp.so.1: cannot open shared object file: No such file or directory"
+)
+
+
+@pytest.mark.parametrize(
+    ("output", "hint"),
+    [
+        (_NO_LIBGOMP, "missing libgomp.so.1: install libgomp1 (Debian, Ubuntu) or libgomp (Fedora, RHEL)."),
+        (_NO_LIBGOMP.replace("libgomp.so.1", "libssl.so.3"), "missing libssl.so.3: install libssl3 (Debian 12,"),
+        (_NO_LIBGOMP.replace("libgomp.so.1", "libcrypto.so.3"), "libssl3t64 (Debian 13, Ubuntu 24.04 and later)"),
+        (_NO_LIBGOMP.replace("libgomp.so.1", "libfoo.so.7"), "missing libfoo.so.7: install the package that has it."),
+        ("llama-server: error while loading shared libraries: libvulkan.so.1: cannot open shared object", "libvulkan"),
+    ],
+)
+def test_a_missing_library_says_what_to_install(output: str, hint: str) -> None:
+    found = missing_library_hint(output)
+    assert found is not None and hint in found
+
+
+@pytest.mark.parametrize("output", ["", "Segmentation fault", "error: unknown argument: --list-devices"])
+def test_other_failures_get_no_library_hint(output: str) -> None:
+    assert missing_library_hint(output) is None
+
+
+def test_listing_devices_says_what_to_install_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    answers = {"--version": (0, "version: 0.8.0-dev (build 12359, commit 8642541b2)"), "--list-devices": (127, _NO_LIBGOMP)}
+    monkeypatch.setattr(runtime_module, "_run_server_command", lambda path, backend, flag: answers[flag])
+    result = verify_runtime(tmp_path, "cpu", [])
+    assert result.error is not None and result.error.startswith("Listing devices failed (exit code 127)")
+    assert result.error.endswith("install libgomp1 (Debian, Ubuntu) or libgomp (Fedora, RHEL).")
 
 
 def test_verify_runtime_needs_a_gpu_build_to_find_a_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
