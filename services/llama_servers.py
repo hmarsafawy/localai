@@ -72,7 +72,7 @@ from services.model_downloads import (
 )
 from services.model_options import memory_info
 from services.model_shape import ModelShape, shape_from_gguf
-from services.processes import tie_to_app
+from services.processes import NO_WINDOW, tie_to_app
 from services.settings import llama_server_logs_dir
 from services.weight_headers import read_local_gguf
 
@@ -283,7 +283,7 @@ def run_fit_params(runtime: LaunchableRuntime, arguments: list[str]) -> str | No
             timeout=FIT_TIMEOUT_SECONDS,
             cwd=runtime.directory,
             env=server_environment(runtime),
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError) as error:
         logger.info("llama-fit-params didn't run: %s", error)
@@ -669,7 +669,7 @@ class LlamaServerService:
                     stderr=subprocess.STDOUT,
                     cwd=runtime.directory,
                     env=server_environment(runtime),
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                    creationflags=NO_WINDOW,
                 )
             except OSError as error:
                 raise ServerStartError(f"Couldn't start llama-server from {runtime.id}: {error}") from error

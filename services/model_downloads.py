@@ -569,7 +569,9 @@ class ModelDownloadService:
 
     @staticmethod
     def _same_version(file: _RepoFile, entry: dict[str, Any] | None) -> bool:
-        return bool(entry) and entry.get("sha256") == file.sha256 and entry.get("size") == file.size
+        if not entry:
+            return False
+        return entry.get("sha256") == file.sha256 and entry.get("size") == file.size
 
     @classmethod
     def _up_to_date(cls, folder: Path, file: _RepoFile, entry: dict[str, Any] | None) -> bool:
@@ -1218,7 +1220,7 @@ class ModelDownloadService:
     @staticmethod
     def _local_option(
         folder: Path, manifest: dict[str, Any], record: dict[str, Any]
-    ) -> tuple[str, LocalModelOption]:
+    ) -> tuple[str | None, LocalModelOption]:
         files = record.get("files") or []
         on_disk = 0
         complete = bool(files)
@@ -1354,7 +1356,8 @@ class ModelDownloadService:
             manifest, doomed = (
                 (None, []) if whole else self._doomed_options(folder, repo_id, quantization, vision_encoder)
             )
-            options = None if whole else {(record.get("role"), record["id"]) for record in doomed}
+            # Every doomed record was picked by its role.
+            options = None if whole else {(record["role"], record["id"]) for record in doomed}
             for check in self._busy_checks:
                 reason = check(repo_id, options)
                 if reason:

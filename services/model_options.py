@@ -446,7 +446,7 @@ def _is_vision_encoder(role: HfRequirementRole) -> bool:
 
 
 def _is_q4k(option: HfRoleOption) -> bool:
-    return bool(option.quantization) and option.quantization.removeprefix("UD-").startswith("Q4_K")
+    return (option.quantization or "").removeprefix("UD-").startswith("Q4_K")
 
 
 def _pick_language_model(options: list[HfRoleOption]) -> HfRoleOption | None:
@@ -460,7 +460,8 @@ def _pick_language_model(options: list[HfRoleOption]) -> HfRoleOption | None:
         exact = [
             option for option in candidates if (option.quantization or "").removeprefix("UD-") == "Q4_K_M"
         ]
-        return (exact or [option for option in candidates if _is_q4k(option)] or [None])[0]
+        matches = exact or [option for option in candidates if _is_q4k(option)]
+        return matches[0] if matches else None
 
     if all(option.fit is None for option in pool):
         return q4k_or_none(pool)

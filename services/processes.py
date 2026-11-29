@@ -11,6 +11,13 @@ import threading
 
 logger = logging.getLogger(__name__)
 
+# Keeps a console program from opening a window of its own on Windows. An `if`
+# rather than an `x if ... else y`, which type checkers don't narrow.
+if sys.platform == "win32":
+    NO_WINDOW = subprocess.CREATE_NO_WINDOW
+else:
+    NO_WINDOW = 0
+
 
 class _WindowsJob:
     """A Windows job object that ends every process in it once the app's handle
@@ -21,6 +28,8 @@ class _WindowsJob:
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 
     def __init__(self) -> None:
+        if sys.platform != "win32":
+            raise OSError("Job objects are only on Windows")
         import ctypes
         from ctypes import wintypes
 
@@ -84,6 +93,8 @@ class _WindowsJob:
         self._handle = handle
 
     def add(self, process: subprocess.Popen[bytes]) -> None:
+        if sys.platform != "win32":
+            raise OSError("Job objects are only on Windows")
         handle = int(process._handle)  # type: ignore[attr-defined]
         if not self._kernel32.AssignProcessToJobObject(self._handle, handle):
             raise self._ctypes.WinError(self._ctypes.get_last_error())

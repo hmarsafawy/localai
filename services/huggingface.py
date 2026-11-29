@@ -206,7 +206,7 @@ class HuggingFaceService:
             info = self.api.model_info(model_id, files_metadata=True)
         index = self._download_pipeline_index(model_id, info)
 
-        resolved_id = getattr(info, "id", None) or getattr(info, "modelId", model_id)
+        resolved_id: str = getattr(info, "id", None) or getattr(info, "modelId", None) or model_id
         own_repo_ids = {model_id.lower(), resolved_id.lower()}
         sizes_by_repo: dict[str, dict[str, int | None]] = {resolved_id: self._sibling_sizes(info)}
 
@@ -827,8 +827,8 @@ class HuggingFaceService:
         for component_name, files in own_files_by_component.items():
             for filename in files:
                 components_by_file.setdefault(filename, []).append(component_name)
-        for component_name, files in matched.items():
-            for filename, _ in files:
+        for component_name, matches in matched.items():
+            for filename, _ in matches:
                 if component_name not in components_by_file.setdefault(filename, []):
                     components_by_file[filename].append(component_name)
         for filename, component_names in components_by_file.items():

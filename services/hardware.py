@@ -39,6 +39,7 @@ from models.hardware import (
     StorageVolume,
 )
 from services.model_options import MemoryBudget
+from services.processes import NO_WINDOW
 from services.settings import data_dir
 
 logger = logging.getLogger(__name__)
@@ -149,7 +150,7 @@ def _run(args: list[str], timeout: float = 15) -> str | None:
             capture_output=True,
             check=False,
             timeout=timeout,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -302,6 +303,8 @@ def _vulkan_loader_available() -> bool:
 def _dxgi_adapters() -> list[dict[str, Any]]:
     """Every graphics adapter Windows knows about. Unlike WMI's `AdapterRAM`,
     which is 32-bit and tops out at 4 GB, this reports real memory sizes."""
+    if sys.platform != "win32":
+        raise OSError("DXGI is only on Windows")
     import ctypes
     from ctypes import POINTER, byref, c_void_p, wintypes
 
@@ -608,7 +611,7 @@ class HardwareService:
             probe = {}
         warnings.extend(str(error) for error in _as_list(probe.get("errors")))
 
-        cpu_row = next(iter(_as_list(probe.get("cpu"))), {})
+        cpu_row: dict[str, Any] = next(iter(_as_list(probe.get("cpu"))), {})
         cpu = CpuInfo(
             name=(cpu_row.get("Name") or "").strip() or platform.processor() or None,
             vendor=normalize_cpu_vendor(cpu_row.get("Manufacturer")),
@@ -619,7 +622,7 @@ class HardwareService:
         )
 
         modules = _as_list(probe.get("memory"))
-        first_module = modules[0] if modules else {}
+        first_module: dict[str, Any] = modules[0] if modules else {}
         return _StaticFacts(
             os=os_info,
             cpu=cpu,
@@ -627,12 +630,14 @@ class HardwareService:
             volumes=windows_volumes(probe),
             module_count=len(modules) or None,
             memory_speed_mhz=first_module.get("ConfiguredClockSpeed") or first_module.get("Speed") or None,
-            memory_type=MEMORY_TYPES.get(first_module.get("SMBIOSMemoryType")),
+            memory_type=MEMORY_TYPES.get(first_module.get("SMBIOSMemoryType", 0)),
             warnings=warnings,
         )
 
     @staticmethod
     def _windows_cpu_features(warnings: list[str]) -> CpuFeatures:
+        if sys.platform != "win32":
+            raise OSError("IsProcessorFeaturePresent is only on Windows")
         import ctypes
 
         try:
