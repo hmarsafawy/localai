@@ -23,9 +23,11 @@ from main import app
 from models.jobs import JobInfo
 from services.jobs import JobContext, JobStore
 from services.llama_converter import (
+    ENVIRONMENT_KEY_LENGTH,
     ENVIRONMENTS_DIR,
     REQUIREMENTS_FILE,
     SOURCES_DIR,
+    ConverterPathError,
     ConverterSpaceError,
     LlamaConverterService,
     converter_environment,
@@ -180,7 +182,11 @@ def runtimes(github: FakeGitHub) -> FakeRuntimes:
 
 
 @pytest.fixture
-def service(tmp_path: Path, runtimes: FakeRuntimes, commands: FakeCommands) -> Iterator[LlamaConverterService]:
+def service(
+    tmp_path: Path, runtimes: FakeRuntimes, commands: FakeCommands, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[LlamaConverterService]:
+    # So how deep this machine's temporary folder is doesn't matter.
+    monkeypatch.setattr(converter_module, "environment_path_limit", lambda: None)
     service = LlamaConverterService(runtimes=runtimes, root=tmp_path / "converter")  # type: ignore[arg-type]
     yield service
     # A job a test didn't wait for would run on into the next test, and use
@@ -441,6 +447,42 @@ def test_not_enough_space_is_refused_up_front(
         service.start_install()
 
 
+def deepest_allowed(service: LlamaConverterService, monkeypatch: pytest.MonkeyPatch, extra: int = 0) -> None:
+    """Sets the limit to where an environment under this service would be, less `extra`."""
+    depth = len(str(service.root / ENVIRONMENTS_DIR / ("0" * ENVIRONMENT_KEY_LENGTH)))
+    monkeypatch.setattr(converter_module, "environment_path_limit", lambda: depth - extra)
+
+
+def test_a_folder_too_deep_for_the_converter_is_refused_before_downloading(
+    service: LlamaConverterService, monkeypatch: pytest.MonkeyPatch, github: FakeGitHub, commands: FakeCommands
+) -> None:
+    deepest_allowed(service, monkeypatch, extra=5)
+    with pytest.raises(ConverterPathError, match="Point LOCALAI_DATA_DIR at a folder at least 5 characters shorter"):
+        service.start_install()
+    assert github.requests == [] and commands.calls == []
+    # A download sets it up inside its own job, where it's refused the same way.
+    job = _run_in_job(service.jobs, lambda context: service.ensure_installed(context, "b100"))
+    assert job.status == "failed" and job.error is not None and "too deep" in job.error
+    assert github.requests == []
+
+    deepest_allowed(service, monkeypatch)
+    install(service)
+
+
+def test_a_converter_set_up_before_the_limit_is_refused_too(
+    service: LlamaConverterService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install(service)
+    assert service.command("b100").python.is_file()
+    deepest_allowed(service, monkeypatch, extra=1)
+    with pytest.raises(ConverterPathError, match="would be \\d+ characters deep"):
+        service.command("b100")
+
+
+def test_only_windows_limits_how_deep_the_environment_is() -> None:
+    assert converter_module.environment_path_limit() == (167 if sys.platform == "win32" else None)
+
+
 # Removing
 
 
@@ -568,3 +610,12 @@ def test_no_space_is_507_over_http(client: TestClient, monkeypatch: pytest.Monke
     response = client.post("/runtimes/llama.cpp/converter/install")
     assert response.status_code == 507
     assert "Not enough free space" in response.json()["detail"]
+
+
+def test_a_folder_too_deep_is_409_over_http(
+    client: TestClient, service: LlamaConverterService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deepest_allowed(service, monkeypatch, extra=1)
+    response = client.post("/runtimes/llama.cpp/converter/install")
+    assert response.status_code == 409
+    assert "too deep for llama.cpp's converter on Windows" in response.json()["detail"]

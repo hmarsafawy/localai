@@ -33,7 +33,12 @@ from models.hf_model import HfModelRequirements, HfRequirementRole, HfRoleOption
 from models.jobs import JobInfo
 from services.huggingface import HuggingFaceService
 from services.jobs import ACTIVE_STATUSES, JobContext, JobStore, download_file
-from services.llama_converter import ConverterCommand, LlamaConverterService, llama_converter_service
+from services.llama_converter import (
+    ConverterCommand,
+    ConverterPathError,
+    LlamaConverterService,
+    llama_converter_service,
+)
 from services.llama_runtime import (
     LaunchableRuntime,
     RuntimeConflictError,
@@ -607,6 +612,12 @@ class ModelDownloadService:
         except (RuntimeNotFoundError, RuntimeConflictError) as error:
             raise ModelDownloadRequestError(
                 f"{resolved_id} has no GGUF files, so it has to be converted, which needs a llama.cpp runtime: {error}"
+            ) from error
+        try:
+            self.converter.check_path()
+        except ConverterPathError as error:
+            raise ModelDownloadRequestError(
+                f"{resolved_id} has no GGUF files, so it has to be converted, but {error}"
             ) from error
         build = parse_build_name(runtime.id)
         tag = build.tag if build else runtime.id
