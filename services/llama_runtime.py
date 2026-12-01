@@ -349,6 +349,39 @@ def _tail(output: str, limit: int = 300) -> str:
     return text if len(text) <= limit else "..." + text[-limit:]
 
 
+_MISSING_LIBRARY = re.compile(r"error while loading shared libraries: (?P<library>[^:\s]+): cannot open shared object")
+_OPENSSL_PACKAGES = (
+    "libssl3 (Debian 12, Ubuntu 22.04), libssl3t64 (Debian 13, Ubuntu 24.04 and later) or openssl-libs (Fedora, RHEL)"
+)
+# The libraries a Linux build needs from the system to start that a bare server
+# or container can lack, and the packages that have them. Read from b12359's
+# ubuntu-x64 and ubuntu-vulkan-x64 builds. The others they need at start (libc,
+# libm, libstdc++, libgcc_s) come with anything that runs C++.
+_LINUX_PACKAGES = {
+    "libgomp.so.1": "libgomp1 (Debian, Ubuntu) or libgomp (Fedora, RHEL)",
+    "libssl.so.3": _OPENSSL_PACKAGES,
+    "libcrypto.so.3": _OPENSSL_PACKAGES,
+}
+
+
+def missing_library_hint(output: str) -> str | None:
+    """What to install when Linux's loader couldn't find a library. It names
+    only the first one missing, so another can come up once that's installed."""
+    match = _MISSING_LIBRARY.search(output)
+    if match is None:
+        return None
+    library = match["library"]
+    packages = _LINUX_PACKAGES.get(library)
+    if packages is None:
+        return f"This machine is missing {library}: install the package that has it."
+    return f"This machine is missing {library}: install {packages}."
+
+
+def _failure(message: str, output: str) -> str:
+    hint = missing_library_hint(output)
+    return f"{message}: {_tail(output)}" + (f". {hint}" if hint else "")
+
+
 @dataclass
 class _Verification:
     verified: bool
@@ -384,7 +417,7 @@ def verify_runtime(runtime_dir: Path, backend: str, gpus: list[GpuInfo]) -> _Ver
     build that silently falls back to the CPU is the failure this exists for."""
     code, output = _run_server_command(runtime_dir, backend, "--version")
     if code != 0:
-        return _Verification(False, error=f"llama-server wouldn't start (exit code {code}): {_tail(output)}")
+        return _Verification(False, error=_failure(f"llama-server wouldn't start (exit code {code})", output))
     match = _VERSION_LINE.search(output)
     version = match["version"] if match else None
     commit = match["commit"] if match else None
@@ -395,7 +428,7 @@ def verify_runtime(runtime_dir: Path, backend: str, gpus: list[GpuInfo]) -> _Ver
             False,
             version=version,
             commit=commit,
-            error=f"Listing devices failed (exit code {code}): {_tail(output)}",
+            error=_failure(f"Listing devices failed (exit code {code})", output),
         )
     devices = parse_list_devices(output)
     gpu_device = match_gpu_device(devices, gpus)
