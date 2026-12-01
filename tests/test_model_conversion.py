@@ -23,7 +23,7 @@ from main import app
 from models.hf_model import HfModelRequirements, HfRequirementRole, HfRoleOption
 from models.jobs import JobInfo
 from services.jobs import JobContext, JobStore
-from services.llama_converter import ConverterCommand, run_command
+from services.llama_converter import ConverterCommand, ConverterPathError, run_command
 from services.llama_runtime import LaunchableRuntime, RuntimeNotFoundError
 from services.model_conversion import (
     ConversionError,
@@ -190,6 +190,11 @@ class FakeConverter:
         self.vision_supported: list[str] | None = ["Idefics3ForConditionalGeneration"]
         self.vision_after_install: list[str] = ["Idefics3ForConditionalGeneration"]
         self.installs: list[str] = []
+        self.path_error: ConverterPathError | None = None
+
+    def check_path(self) -> None:
+        if self.path_error is not None:
+            raise self.path_error
 
     def architectures(self, tag: str) -> list[str] | None:
         return self.supported
@@ -488,6 +493,15 @@ def test_converting_needs_a_runtime(service: ModelDownloadService, converter: Fa
     converter.runtimes.active = None
     with pytest.raises(ModelDownloadRequestError, match="needs a llama.cpp runtime: No llama.cpp runtime is active"):
         service.start(REPO)
+
+
+def test_a_folder_too_deep_to_convert_in_is_refused_up_front(
+    service: ModelDownloadService, converter: FakeConverter
+) -> None:
+    converter.path_error = ConverterPathError("C:\\deep is too deep for llama.cpp's converter on Windows")
+    with pytest.raises(ModelDownloadRequestError, match="has to be converted, but C:\\\\deep is too deep"):
+        service.start(REPO)
+    assert service.jobs.all_jobs() == []
 
 
 def test_only_known_quantizations_can_be_chosen(service: ModelDownloadService) -> None:

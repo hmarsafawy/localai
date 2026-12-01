@@ -76,6 +76,17 @@ PIP_TIMEOUT_SECONDS = 30 * 60
 # Importing PyTorch the first time can take a while on a slow disk.
 CHECK_TIMEOUT_SECONDS = 5 * 60
 OUTPUT_TAIL_LINES = 20
+# An environment's folder is named by this many characters of its key.
+ENVIRONMENT_KEY_LENGTH = 16
+# How deep an environment's folder can be on Windows. Deeper, Windows won't load
+# sentencepiece's DLLs ("The filename or extension is too long"), even with long
+# paths turned on, so no model with a SentencePiece vocabulary, such as the Llama
+# family, converts. Their full path can be 250 characters at most, and the
+# longest, `Lib\site-packages\sentencepiece.libs\msvcp140-<32 hex>.dll`, is 83
+# below the environment. torch's DLLs stop loading 33 characters deeper, and
+# numpy's load from any depth. Measured on Windows 10 with sentencepiece 0.2.3
+# and torch 2.11.0, which b12359's converter installs.
+WINDOWS_ENVIRONMENT_PATH_LIMIT = 167
 
 _SAFE_TAG = re.compile(r"^b\d+$")
 _LINE_BREAK = re.compile(rb"\r\n|\r|\n")
@@ -101,6 +112,10 @@ _WITHHELD_VARIABLES = {
 
 class ConverterSpaceError(RuntimeInstallError):
     """The drive holding the converters is too full to set one up."""
+
+
+class ConverterPathError(RuntimeConflictError):
+    """The converters' folder is too deep for a converter to run from it."""
 
 
 @dataclass(frozen=True)
@@ -236,7 +251,12 @@ def environment_key(source: Path, python_version: str) -> str:
     digest = hashlib.sha256(python_version.encode())
     for path in sorted(requirement_files(source), key=lambda path: path.name):
         digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-    return digest.hexdigest()[:16]
+    return digest.hexdigest()[:ENVIRONMENT_KEY_LENGTH]
+
+
+def environment_path_limit() -> int | None:
+    """How many characters deep an environment's folder can be, if there's a limit."""
+    return WINDOWS_ENVIRONMENT_PATH_LIMIT if sys.platform == "win32" else None
 
 
 def parse_supported_models(output: str) -> dict[str, list[str]]:
@@ -317,7 +337,7 @@ class LlamaConverterService:
         return self.root / ENVIRONMENTS_DIR / key
 
     def _environment_ready(self, key: object) -> bool:
-        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{16}", key):
+        if not isinstance(key, str) or not re.fullmatch(f"[0-9a-f]{{{ENVIRONMENT_KEY_LENGTH}}}", key):
             return False
         environment = self._environment_dir(key)
         return (
@@ -350,7 +370,21 @@ class LlamaConverterService:
         manifest = self._ready_manifest(tag)
         return None if manifest is None else list(manifest.get("vision_architectures") or [])
 
+    def check_path(self) -> None:
+        """Refuses a folder too deep for a converter to run from, before a
+        gigabyte is downloaded to find that out."""
+        limit = environment_path_limit()
+        depth = len(str(self._environment_dir("0" * ENVIRONMENT_KEY_LENGTH)))
+        if limit is not None and depth > limit:
+            excess = depth - limit
+            raise ConverterPathError(
+                f"{self.root} is too deep for llama.cpp's converter on Windows: its Python environment would be "
+                f"{depth} characters deep, and Windows won't load its DLLs from deeper than {limit}. "
+                f"Point LOCALAI_DATA_DIR at a folder at least {excess} character{'' if excess == 1 else 's'} shorter."
+            )
+
     def command(self, tag: str) -> ConverterCommand:
+        self.check_path()
         manifest = self._ready_manifest(tag)
         if manifest is None:
             raise RuntimeNotFoundError(f"The converter for {tag} isn't set up")
@@ -401,6 +435,7 @@ class LlamaConverterService:
         build = parse_build_name(runtime.id)
         if build is None:
             raise RuntimeNotFoundError(f"No installed runtime called {runtime.id}")
+        self.check_path()
         if self._ready_manifest(build.tag) is None:
             has_environment = any(self._environment_ready(converter.environment) for converter in self._installed())
             self._check_space(SOURCE_SPACE_BYTES + (0 if has_environment else ENVIRONMENT_SPACE_BYTES))
@@ -433,6 +468,7 @@ class LlamaConverterService:
             return self._install_once(context, tag)
 
     def _install_once(self, context: JobContext, tag: str) -> dict[str, Any]:
+        self.check_path()
         source = self._source_dir(tag)
         manifest = _read_json(source / MANIFEST_NAME)
         if manifest is not None and self._environment_ready(manifest.get("environment")):
