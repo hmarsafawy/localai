@@ -297,11 +297,11 @@ def download_file(
 
     if sha256 is not None:
         context.update(stage="verifying_checksum")
-        actual = _sha256_of(destination, context)
-        if actual.lower() != sha256.lower():
+        digest = _sha256_of(destination, context)
+        if digest.lower() != sha256.lower():
             destination.unlink()
             raise DownloadIntegrityError(
-                f"{destination.name} failed its SHA-256 check (expected {sha256}, got {actual}). "
+                f"{destination.name} failed its SHA-256 check (expected {sha256}, got {digest}). "
                 "The file was removed; try again."
             )
 

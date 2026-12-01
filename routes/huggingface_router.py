@@ -52,7 +52,7 @@ def map_hf_error(error: HfHubHTTPError) -> HTTPException:
 async def search_models(filters: HfModelSearchRequest = Query()) -> HfModelSearchResponse:
     items = await to_thread.run_sync(service.search_models, filters)
     return HfModelSearchResponse(
-        items=items[: filters.limit],
+        items=[HfModelResponse.model_validate(item) for item in items[: filters.limit]],
         limit=filters.limit,
         has_more=len(items) > filters.limit,
     )

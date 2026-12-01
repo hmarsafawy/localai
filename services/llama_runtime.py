@@ -47,6 +47,7 @@ from models.runtime import (
 from services.hardware import HardwareService, budget_from_hardware, hardware_service, rocm_sdk_directories
 from services.jobs import JobContext, JobStore, download_file
 from services.model_options import MemoryBudget
+from services.processes import NO_WINDOW
 from services.settings import github_token, llama_runtimes_dir
 
 logger = logging.getLogger(__name__)
@@ -368,7 +369,7 @@ def _run_server_command(runtime_dir: Path, backend: str, flag: str) -> tuple[int
             timeout=VERIFY_TIMEOUT_SECONDS,
             cwd=runtime_dir,
             env=runtime_environment(runtime_dir, backend),
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            creationflags=NO_WINDOW,
         )
     except subprocess.TimeoutExpired:
         return None, f"timed out after {VERIFY_TIMEOUT_SECONDS}s"
@@ -425,11 +426,11 @@ def safe_extract(archive: Path, destination: Path, check: Callable[[], None] | N
                 bundle.extract(member, root)
         return
     try:
-        with tarfile.open(archive, "r:gz") as bundle:
-            for member in bundle:
+        with tarfile.open(archive, "r:gz") as tar:
+            for entry in tar:
                 if check:
                     check()
-                bundle.extract(member, root, filter="data")
+                tar.extract(entry, root, filter="data")
     except tarfile.FilterError as error:
         raise UnsafeArchiveError(f"Archive entry refused: {error}") from error
     except tarfile.ReadError as error:
@@ -464,7 +465,7 @@ class _ResolvedRelease:
     tag: str
     stable_version: str | None
     commit: str | None
-    published_at: str | None
+    published_at: datetime | None
     assets: list[dict[str, Any]]
 
     def builds_for(self, os_name: str, arch: str) -> list[ParsedBuild]:
@@ -601,12 +602,13 @@ class LlamaRuntimeService:
 
     @staticmethod
     def _to_resolved(release: dict[str, Any], requested: str, stable_version: str | None) -> _ResolvedRelease:
+        published = release.get("published_at")
         return _ResolvedRelease(
             requested=requested,
             tag=release["tag_name"],
             stable_version=stable_version,
             commit=release.get("target_commitish"),
-            published_at=release.get("published_at"),
+            published_at=datetime.fromisoformat(published) if isinstance(published, str) else None,
             assets=_uploaded_assets(release),
         )
 
@@ -745,6 +747,7 @@ class LlamaRuntimeService:
             context.check_cancelled()
             path = self.root / build.id
             already_installed = path.exists()
+            manifest: dict[str, Any] | None
             if already_installed:
                 manifest = self._existing_build(build, hardware)
             else:

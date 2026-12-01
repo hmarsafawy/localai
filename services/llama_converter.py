@@ -49,7 +49,7 @@ from services.llama_runtime import (
     llama_runtime_service,
     parse_build_name,
 )
-from services.processes import tie_to_app
+from services.processes import NO_WINDOW, tie_to_app
 from services.settings import llama_converter_dir
 
 logger = logging.getLogger(__name__)
@@ -130,7 +130,7 @@ def run_command(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        creationflags=NO_WINDOW,
     )
     tie_to_app(process)
     lines: queue.Queue[str | None] = queue.Queue()

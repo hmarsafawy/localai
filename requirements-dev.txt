@@ -7,3 +7,5 @@ pytest-cov>=7.0,<8.0
 pytest-randomly>=5.0,<6.0
 # Exact, so a new release's rules can't fail a change that didn't touch them.
 ruff==0.17.6
+mypy==2.4.1
+types-psutil==7.2.2.20261122

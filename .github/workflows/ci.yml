@@ -29,6 +29,24 @@ jobs:
       # Findings show up on the pull request's changed lines.
       - run: ruff check . --output-format github
 
+  types:
+    name: Types
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      # The app's own packages too, so mypy knows their types.
+      - run: pip install -r requirements-dev.txt
+      # mypy.ini says what to check. The code has branches for Windows and for
+      # Linux, and mypy only reads the ones for the platform it checks as.
+      - run: mypy --platform linux
+      - run: mypy --platform win32
+
   tests:
     name: Tests (${{ matrix.os }})
     strategy:
