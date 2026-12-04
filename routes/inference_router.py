@@ -8,13 +8,16 @@ so clients show their message."""
 
 import json
 import secrets
+from collections.abc import Mapping
 from typing import Annotated, Any
 
+import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.background import BackgroundTask
 
+from models.servers import ModelServer
 from services import settings
 from services.inference_proxy import UpstreamUnavailableError, inference_proxy as proxy
 from services.llama_servers import ModelLoadingError, ModelNotRunningError, llama_server_service as servers
@@ -137,19 +140,7 @@ async def _forward(request: Request, path: str) -> StreamingResponse:
     if model is not None and not isinstance(model, str):
         raise OpenAIError(400, "`model` must be a string.")
 
-    try:
-        server = servers.find_running(model)
-    except ModelNotRunningError as error:
-        raise OpenAIError(404, str(error), code="model_not_found") from error
-    except ModelLoadingError as error:
-        raise OpenAIError(
-            503, str(error), "server_error", "model_loading", headers={"Retry-After": str(RETRY_AFTER_SECONDS)}
-        ) from error
-    try:
-        upstream = await proxy.open(server, path, body, request.headers)
-    except UpstreamUnavailableError as error:
-        raise OpenAIError(502, str(error), "server_error", "model_unavailable") from error
-
+    upstream = await open_upstream(find_server(model), path, body, request.headers)
     # Its own errors, such as a prompt longer than the context, are in OpenAI's
     # format already, so they go back as they are too.
     headers = {"cache-control": upstream.headers["cache-control"]} if "cache-control" in upstream.headers else None
@@ -160,3 +151,25 @@ async def _forward(request: Request, path: str) -> StreamingResponse:
         media_type=upstream.headers.get("content-type"),
         background=BackgroundTask(upstream.aclose),
     )
+
+
+def find_server(model: str | None) -> ModelServer:
+    """The running server a request is for, by `model` (see `find_running`), or
+    the reason there isn't one as an OpenAIError."""
+    try:
+        return servers.find_running(model)
+    except ModelNotRunningError as error:
+        raise OpenAIError(404, str(error), code="model_not_found") from error
+    except ModelLoadingError as error:
+        raise OpenAIError(
+            503, str(error), "server_error", "model_loading", headers={"Retry-After": str(RETRY_AFTER_SECONDS)}
+        ) from error
+
+
+async def open_upstream(server: ModelServer, path: str, body: bytes, headers: Mapping[str, str]) -> httpx.Response:
+    """Sends the request to the server, returning once its reply's status and
+    headers are in. Read the body with `proxy.passthrough`, or read it and close it."""
+    try:
+        return await proxy.open(server, path, body, headers)
+    except UpstreamUnavailableError as error:
+        raise OpenAIError(502, str(error), "server_error", "model_unavailable") from error

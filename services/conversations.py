@@ -1,0 +1,261 @@
+"""Conversations kept in the database, for `POST /chat` and `/conversations`.
+
+- A turn is saved whole, in one transaction: the user's message and the reply
+  together, and the conversation too when it's new. A reply that failed saves
+  nothing, so the client can just send the message again.
+- One reply at a time per conversation. A second message sent while the first is
+  being answered would be answered from the same history, and the two exchanges
+  would then be stored one after the other as if the second had seen the first.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from models.conversations import Conversation, ConversationSummary, Message
+from services.database import Database, database
+
+# A title is the first message, cut to this many characters.
+TITLE_LENGTH = 80
+
+
+class ConversationNotFoundError(Exception):
+    pass
+
+
+class ConversationBusyError(Exception):
+    """A reply to the conversation is being written, or it's being deleted."""
+
+
+@dataclass(frozen=True)
+class Reply:
+    """What the model replied, as llama-server reported it."""
+
+    content: str
+    reasoning: str | None = None
+    finish_reason: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+    @classmethod
+    def from_completion(cls, completion: Any) -> Reply:
+        """From llama-server's chat completion, not streamed. Raises ValueError
+        if it isn't one. Anything but the reply's text may be missing."""
+        try:
+            choice = completion["choices"][0]
+            message = choice["message"]
+            content = message.get("content") or ""
+        except (LookupError, TypeError, AttributeError) as error:
+            raise ValueError("it has no `choices[0].message`") from error
+        if not isinstance(content, str):
+            raise ValueError("its `content` isn't text")
+        usage = completion.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        return cls(
+            content=content,
+            # Where llama-server puts a thinking model's thoughts, unless it was
+            # told to leave them in the content.
+            reasoning=_of_type(message.get("reasoning_content"), str) or None,
+            finish_reason=_of_type(choice.get("finish_reason"), str),
+            prompt_tokens=_of_type(usage.get("prompt_tokens"), int),
+            completion_tokens=_of_type(usage.get("completion_tokens"), int),
+        )
+
+
+@dataclass(frozen=True)
+class History:
+    # The model that replied last, if any did.
+    model: str | None
+    # As the model is sent them: `role` and `content`, in order. Reasoning is
+    # left out, as thinking models' chat templates (Qwen3's, DeepSeek-R1's)
+    # leave earlier turns' thinking out anyway.
+    messages: list[dict[str, str]] = field(default_factory=list)
+
+
+def now() -> str:
+    # Microseconds always, so every time has the same width and they sort as text.
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def title_from(text: str) -> str:
+    """The first message with its whitespace collapsed, cut at a word to
+    TITLE_LENGTH characters, ending in "…" when cut."""
+    words = " ".join(text.split())
+    if len(words) <= TITLE_LENGTH:
+        return words
+    # One character short, for the "…".
+    cut = words[: TITLE_LENGTH - 1]
+    if words[TITLE_LENGTH - 1] != " ":
+        # It ends inside a word, so go back to the space before it, unless that
+        # would lose more than half the title, as with a long URL.
+        space = cut.rfind(" ")
+        if space > TITLE_LENGTH // 2:
+            cut = cut[:space]
+    return cut.rstrip() + "…"
+
+
+class ConversationStore:
+    def __init__(self, db: Database = database) -> None:
+        self._db = db
+        self._busy: set[str] = set()
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def hold(self, conversation_id: str) -> Iterator[None]:
+        """Holds the conversation while a reply to it is written, or while it's
+        deleted. Raises ConversationBusyError if something else holds it."""
+        with self._lock:
+            if conversation_id in self._busy:
+                raise ConversationBusyError(
+                    f"A reply to conversation {conversation_id} is being written. Try again once it's in."
+                )
+            self._busy.add(conversation_id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._busy.discard(conversation_id)
+
+    def history(self, conversation_id: str) -> History:
+        with self._db.transaction() as connection:
+            row = connection.execute("SELECT model FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+            if row is None:
+                raise _not_found(conversation_id)
+            messages = connection.execute(
+                "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id", (conversation_id,)
+            ).fetchall()
+        return History(model=row[0], messages=[{"role": role, "content": content} for role, content in messages])
+
+    def save_turn(
+        self,
+        conversation_id: str | None,
+        *,
+        model: str,
+        system: str | None,
+        message: str,
+        asked_at: str,
+        reply: Reply,
+    ) -> str:
+        """Saves the user's message and the reply, starting a conversation if
+        `conversation_id` is None, and returns the conversation's id."""
+        replied_at = now()
+        with self._db.transaction() as connection:
+            if conversation_id is None:
+                conversation_id = uuid.uuid4().hex
+                connection.execute(
+                    "INSERT INTO conversations (id, title, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (conversation_id, title_from(message), model, asked_at, replied_at),
+                )
+                if system is not None:
+                    _insert(connection, conversation_id, "system", system, asked_at)
+            else:
+                updated = connection.execute(
+                    "UPDATE conversations SET model = ?, updated_at = ? WHERE id = ?",
+                    (model, replied_at, conversation_id),
+                )
+                if updated.rowcount == 0:
+                    raise _not_found(conversation_id)
+            _insert(connection, conversation_id, "user", message, asked_at)
+            _insert(
+                connection,
+                conversation_id,
+                "assistant",
+                reply.content,
+                replied_at,
+                model=model,
+                reasoning=reply.reasoning,
+                finish_reason=reply.finish_reason,
+                prompt_tokens=reply.prompt_tokens,
+                completion_tokens=reply.completion_tokens,
+            )
+        return conversation_id
+
+    def summaries(self, limit: int = 50, offset: int = 0) -> list[ConversationSummary]:
+        """Newest first: the one replied to last at the top. The count comes
+        from the index on messages, so no message is read."""
+        with self._db.transaction() as connection:
+            cursor = connection.execute(
+                """
+                SELECT id, title, model, created_at, updated_at,
+                    (SELECT count(*) FROM messages WHERE conversation_id = conversations.id) AS message_count
+                FROM conversations
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            )
+            return [ConversationSummary.model_validate(row) for row in _rows(cursor)]
+
+    def get(self, conversation_id: str) -> Conversation:
+        with self._db.transaction() as connection:
+            cursor = connection.execute(
+                "SELECT id, title, model, created_at, updated_at FROM conversations WHERE id = ?", (conversation_id,)
+            )
+            found = _rows(cursor)
+            if not found:
+                raise _not_found(conversation_id)
+            cursor = connection.execute(
+                """
+                SELECT id, role, content, reasoning, model, finish_reason, prompt_tokens, completion_tokens, created_at
+                FROM messages WHERE conversation_id = ? ORDER BY id
+                """,
+                (conversation_id,),
+            )
+            messages = [Message.model_validate(row) for row in _rows(cursor)]
+        return Conversation.model_validate({**found[0], "message_count": len(messages), "messages": messages})
+
+    def delete(self, conversation_id: str) -> None:
+        """Deletes the conversation with its messages, and gives their space
+        back to the disk. Not while a reply to it is being written."""
+        with self.hold(conversation_id):
+            with self._db.transaction() as connection:
+                deleted = connection.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+                if deleted.rowcount == 0:
+                    raise _not_found(conversation_id)
+            self._db.reclaim_space()
+
+
+def _insert(
+    connection: sqlite3.Connection,
+    conversation_id: str,
+    role: str,
+    content: str,
+    created_at: str,
+    *,
+    model: str | None = None,
+    reasoning: str | None = None,
+    finish_reason: str | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO messages (conversation_id, role, model, finish_reason, prompt_tokens, completion_tokens,
+            created_at, reasoning, content)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (conversation_id, role, model, finish_reason, prompt_tokens, completion_tokens, created_at, reasoning, content),
+    )
+
+
+def _of_type[T](value: Any, kind: type[T]) -> T | None:
+    return value if isinstance(value, kind) else None
+
+
+def _rows(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+
+def _not_found(conversation_id: str) -> ConversationNotFoundError:
+    return ConversationNotFoundError(f"No conversation {conversation_id}.")
+
+
+conversation_store = ConversationStore()

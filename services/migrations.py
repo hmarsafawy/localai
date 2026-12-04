@@ -8,4 +8,37 @@ databases that already ran it wouldn't run it again. Add a new step instead.
 A step mustn't begin or end a transaction itself: it already runs in one.
 """
 
-MIGRATIONS: tuple[str, ...] = ()
+# 1: conversations and their messages (services/conversations.py).
+# - Ids are uuid4 hex, and times are ISO 8601 in UTC with microseconds, so they
+#   sort as text.
+# - A conversation's system prompt is its first message, with the role `system`.
+# - `model` on a conversation is the last one that replied, which the next
+#   message goes to unless it names another. On a message, it's the one that
+#   wrote it.
+# - `content` is the last column: SQLite reads a large value only when a query
+#   asks for its column, so listing never touches the text.
+CONVERSATIONS = """
+CREATE TABLE conversations (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    model TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX conversations_by_updated ON conversations (updated_at);
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant')),
+    model TEXT,
+    finish_reason TEXT,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    created_at TEXT NOT NULL,
+    reasoning TEXT,
+    content TEXT NOT NULL
+);
+CREATE INDEX messages_by_conversation ON messages (conversation_id, id);
+"""
+
+MIGRATIONS: tuple[str, ...] = (CONVERSATIONS,)

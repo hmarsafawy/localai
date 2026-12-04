@@ -16,7 +16,6 @@ from pathlib import Path
 import httpx
 import psutil
 import pytest
-import uvicorn
 from fastapi.testclient import TestClient
 
 import main
@@ -66,6 +65,7 @@ from tests.llama_server.fakes import (
     FakeHardware,
     FakeLibrary,
     FakeRuntimes,
+    app_served,
     free_port,
     last_request,
     local_proxy,
@@ -1398,24 +1398,12 @@ def test_a_client_that_leaves_stops_the_reply(
     monkeypatch.delenv("LOCALAI_API_KEY", raising=False)
     model = library.add(reply=" ".join(["word"] * 200), word_seconds=0.05)
     server = running(service)
-    port = free_port()
-    app_server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, lifespan="off", log_level="warning"))
-    thread = threading.Thread(target=app_server.run, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 10
-        while not app_server.started and time.monotonic() < deadline:
-            time.sleep(0.02)
-        url = f"http://127.0.0.1:{port}/v1/chat/completions"
-        with httpx.Client(trust_env=False) as client:
-            with client.stream("POST", url, json=chat(server.model_name, stream=True)) as response:
-                assert next(response.iter_lines()).startswith("data: ")
+    with app_served() as url, httpx.Client(trust_env=False) as client:
+        with client.stream("POST", f"{url}/v1/chat/completions", json=chat(server.model_name, stream=True)) as response:
+            assert next(response.iter_lines()).startswith("data: ")
         # The whole reply takes 10 seconds. It should end long before.
         cancelled = Path(f"{model}.cancelled")
         deadline = time.monotonic() + 5
         while not cancelled.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert cancelled.exists()
-    finally:
-        app_server.should_exit = True
-        thread.join(10)

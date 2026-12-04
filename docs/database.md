@@ -1,8 +1,9 @@
 # The app's database
 
 The app's own records go in one SQLite file: `localai.db` in the data folder
-(`LOCALAI_DATA_DIR`, the app's own folder by default). Chat history comes first,
-then accounts, records of attachments, and documents for retrieval.
+(`LOCALAI_DATA_DIR`, the app's own folder by default). Chat history comes first
+([conversations.md](conversations.md)), then accounts, records of attachments,
+and documents for retrieval.
 `services/database.py` opens the file, and `services/migrations.py` holds its
 schema.
 

@@ -15,11 +15,15 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import uvicorn
 
+from main import app
 from models.downloads import LocalModelOption
 from models.hardware import GpuInfo
 from models.runtime import RuntimeDevice
@@ -95,9 +99,33 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, {"error": {"code": 404, "message": "File Not Found", "type": "not_found_error"}})
         if "reply_error" in behaviour:
             return self.send(400, {"error": {"code": 400, "message": behaviour["reply_error"], "type": "exceed_context_size_error"}})
+        if "raw_reply" in behaviour:
+            data = behaviour["raw_reply"].encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
+        if behaviour.get("cut_reply"):
+            # As if it died partway through sending the reply.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            return self.wfile.write(b'{"choices": [')
+        request = json.loads(body)
         words = behaviour.get("reply", "Hello from the fake").split()
-        if not json.loads(body).get("stream"):
-            return self.send(200, {"object": "chat.completion", "choices": [{"message": {"content": " ".join(words)}}]})
+        if not request.get("stream"):
+            time.sleep(behaviour.get("word_seconds", 0) * len(words))
+            message = {"role": "assistant", "content": " ".join(words)}
+            if "reasoning" in behaviour:
+                message["reasoning_content"] = behaviour["reasoning"]
+            # A token a word, for counts that are easy to check.
+            prompt = request.get("prompt") or " ".join(m["content"] for m in request.get("messages", []))
+            usage = {"prompt_tokens": len(prompt.split()), "completion_tokens": len(words)}
+            usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+            choice = {"index": 0, "finish_reason": behaviour.get("finish_reason", "stop"), "message": message}
+            return self.send(200, {"object": "chat.completion", "choices": [choice], "usage": usage})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -247,6 +275,24 @@ def local_proxy() -> InferenceProxy:
     """Without keep-alive: each test request runs in an event loop of its own,
     and a connection can't be used from another."""
     return InferenceProxy(httpx.AsyncClient(trust_env=False, limits=httpx.Limits(max_keepalive_connections=0)))
+
+
+@contextmanager
+def app_served() -> Iterator[str]:
+    """The app at a real address, for tests of a client that leaves: only a
+    real server sees it go. Yields the app's URL."""
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, lifespan="off", log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(10)
 
 
 def last_request(model_path: Path) -> dict:

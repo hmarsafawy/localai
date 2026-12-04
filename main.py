@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from anyio import to_thread
 from fastapi import FastAPI
 
+from routes.chat_router import router as chat_router
+from routes.conversation_router import router as conversation_router
 from routes.huggingface_router import router as huggingface_router
 from routes.inference_router import OpenAIError, openai_error_handler, router as inference_router
 from routes.library_router import router as library_router
@@ -34,7 +36,7 @@ app = FastAPI(
     description=(
         "Find models on Hugging Face, see what this machine can run, download them, "
         "manage the runtimes that run them, and run them. Running models are served "
-        "with an OpenAI-compatible API at /v1."
+        "with an OpenAI-compatible API at /v1, and at /chat in conversations the app keeps."
     ),
     lifespan=lifespan,
 )
@@ -53,6 +55,8 @@ app.include_router(system_router, prefix="/system", tags=["System"])
 app.include_router(runtime_router, prefix="/runtimes/llama.cpp", tags=["Runtimes"])
 app.include_router(server_router, prefix="/servers", tags=["Servers"])
 app.include_router(inference_router, prefix="/v1", tags=["Inference"])
+app.include_router(chat_router, prefix="/chat", tags=["Conversations"])
+app.include_router(conversation_router, prefix="/conversations", tags=["Conversations"])
 
 
 if __name__ == "__main__":
