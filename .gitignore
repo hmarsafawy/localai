@@ -229,3 +229,6 @@ __marimo__/
 
 # llama-server output, one file per launch
 /logs/
+
+# The app's database, with its -wal and -shm files while it's open
+/localai.db*
