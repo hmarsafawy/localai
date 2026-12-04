@@ -187,6 +187,47 @@ def test_a_streamed_chat_reply_is_saved_as_it_came(client: httpx.Client, gguf_se
     assert client.delete(f"/conversations/{conversation_id}", headers=AUTH).status_code == 204
 
 
+def test_chat_leaves_out_the_oldest_turn_once_it_doesnt_fit(client: httpx.Client, gguf_server: dict[str, Any]) -> None:
+    """At the very edge, with the model's own count of the prompt: a reply
+    limit that leaves just room for the whole prompt sends it all, and one
+    token more leaves out the oldest turn."""
+    model, context = gguf_server["model_name"], gguf_server["loaded"]["context_size"]
+    # A reply of a line: the limits here are thousands of tokens.
+    settings = {"temperature": 0, "seed": 1, "stop": ["\n"]}
+    first = client.post(
+        "/chat", headers=AUTH, json={"model": model, "content": "My favourite colour is green.", **settings}
+    )
+    assert first.status_code == 200, first.text
+    conversation_id = first.json()["conversation_id"]
+    question = {"role": "user", "content": "What is my favourite colour?"}
+
+    def history() -> list[dict[str, str]]:
+        saved = client.get(f"/conversations/{conversation_id}", headers=AUTH).json()["messages"]
+        return [{"role": message["role"], "content": message["content"]} for message in saved]
+
+    def prompt_tokens(messages: list[dict[str, str]]) -> int:
+        body = {"model": model, "messages": messages, "max_tokens": 1}
+        response = client.post("/v1/chat/completions", headers=AUTH, json=body)
+        assert response.status_code == 200, response.text
+        return response.json()["usage"]["prompt_tokens"]
+
+    def ask(max_tokens: int) -> tuple[int, int]:
+        """How many messages were left out, and the prompt's length."""
+        body = {"conversation_id": conversation_id, "content": question["content"], "max_tokens": max_tokens}
+        response = client.post("/chat", headers=AUTH, json={**body, **settings})
+        assert response.status_code == 200, response.text
+        return int(response.headers["conversation-omitted-messages"]), response.json()["usage"]["prompt_tokens"]
+
+    whole = prompt_tokens([*history(), question])
+    assert ask(context - whole) == (0, whole)
+
+    earlier = history()
+    whole = prompt_tokens([*earlier, question])
+    assert ask(context - whole + 1) == (2, prompt_tokens([*earlier[2:], question]))
+    assert len(history()) == 6
+    assert client.delete(f"/conversations/{conversation_id}", headers=AUTH).status_code == 204
+
+
 def test_plain_completions_go_through_too(client: httpx.Client, gguf_server: dict[str, Any]) -> None:
     body = {"model": gguf_server["model_name"], "prompt": "The capital of France is", "max_tokens": 8, "temperature": 0}
     response = client.post("/v1/completions", headers=AUTH, json=body)
