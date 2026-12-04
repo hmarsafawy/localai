@@ -1,4 +1,8 @@
 fastapi>=0.114,<1.0
+# FastAPI's own requirement since 0.165. Its telemetry calls get_logger() with
+# arguments that opentelemetry-api 1.46.0 (2026-12-04) no longer takes, which
+# fails every request. Drop this once a FastAPI release works with 1.46.
+opentelemetry-api<1.46
 uvicorn[standard]>=0.30,<1.0
 huggingface-hub>=0.36,<1.0
 python-dotenv>=1.0,<2.0
