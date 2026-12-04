@@ -8,8 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
-from services import database as database_module
-from services.database import Database, DatabaseError, DatabaseVersionError
+from services import database as database_module, settings
+from services.database import Database, DatabaseError, DatabaseVersionError, NetworkDriveError
 from services.inference_proxy import InferenceProxy
 from services.migrations import MIGRATIONS
 
@@ -110,6 +110,43 @@ def test_a_file_that_isnt_a_database_is_refused(tmp_path: Path) -> None:
     with pytest.raises(DatabaseError, match="can't be used as LocalAI's database: file is not a database"):
         db.open()
     assert not db.is_open
+
+
+def test_a_database_on_a_network_drive_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[Path] = []
+
+    def on_a_share(path: Path) -> str:
+        asked.append(path)
+        return "an NFS share"
+
+    monkeypatch.setattr(database_module, "network_drive", on_a_share)
+    path = tmp_path / "share" / "app.db"
+    db = Database(path, [FIRST])
+    with pytest.raises(NetworkDriveError) as refused:
+        db.open()
+    assert str(refused.value) == (
+        f"{path} is on an NFS share, where SQLite can't lock a file reliably, so conversations could be lost. "
+        f"Set LOCALAI_DATA_DIR to a folder on a local disk. The models can stay where they are: "
+        f"set LOCALAI_MODELS_DIR to {settings.models_dir()}."
+    )
+    # Asked about the file itself, which could be a link to somewhere else.
+    assert asked == [path]
+    # Nothing was made there.
+    assert not (tmp_path / "share").exists()
+    assert not db.is_open
+
+
+def test_the_app_wont_start_with_its_database_on_a_network_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(database_module.database, "_path", None)
+    monkeypatch.setenv("LOCALAI_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(database_module, "network_drive", lambda path: "a network drive")
+    monkeypatch.setattr(main, "inference_proxy", InferenceProxy())
+    monkeypatch.setattr(main.hardware_service, "preload", lambda: None)
+    with pytest.raises(NetworkDriveError, match="localai.db is on a network drive"), TestClient(main.app):
+        pass
+    assert not (tmp_path / "localai.db").exists()
 
 
 def test_a_transaction_commits_or_rolls_back(tmp_path: Path) -> None:

@@ -6,6 +6,8 @@ are in docs/database.md.
 - It's opened when the app starts, so a database the app can't use stops it
   there, and on first use by anything that runs without the app's startup.
 - Opening it brings its schema up to date (`services/migrations.py`).
+- It isn't opened on a network drive, where SQLite's locking can't be trusted
+  (`services/network_drives.py`).
 - There's one connection. Every use goes through `transaction()`, which holds a
   lock for its duration, so threads take turns. Each turn is a fraction of a
   millisecond, and replies come from the GPU far more slowly than that.
@@ -21,6 +23,7 @@ from pathlib import Path
 
 from services import settings
 from services.migrations import MIGRATIONS
+from services.network_drives import network_drive
 
 # How long to wait for the file when another program, such as a backup tool,
 # has it locked, before giving up with "database is locked".
@@ -33,6 +36,10 @@ class DatabaseError(Exception):
 
 class DatabaseVersionError(DatabaseError):
     """The database was made by a newer version of the app."""
+
+
+class NetworkDriveError(DatabaseError):
+    """The database would be on a network drive."""
 
 
 class Database:
@@ -60,6 +67,7 @@ class Database:
         if self._connection is not None:
             return self._connection
         path = self.path
+        self._refuse_network_drive(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         # isolation_level=None: no transactions behind the code's back. Each one
         # is begun and ended by `transaction()`.
@@ -77,6 +85,20 @@ class Database:
             raise
         self._connection = connection
         return connection
+
+    @staticmethod
+    def _refuse_network_drive(path: Path) -> None:
+        """Before anything is made there. Another computer, or Windows and WSL
+        on one, can write to the file while the app holds SQLite's lock on it,
+        and what one of them wrote is lost without an error (docs/database.md)."""
+        where = network_drive(path)
+        if where is None:
+            return
+        raise NetworkDriveError(
+            f"{path} is on {where}, where SQLite can't lock a file reliably, so conversations could "
+            f"be lost. Set LOCALAI_DATA_DIR to a folder on a local disk. The models can stay where "
+            f"they are: set LOCALAI_MODELS_DIR to {settings.models_dir()}."
+        )
 
     @staticmethod
     def _configure(connection: sqlite3.Connection) -> None:

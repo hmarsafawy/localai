@@ -117,5 +117,70 @@ used sqlite-vec 0.1.9, 768-dimension float32 vectors, and the 10 nearest matches
 
 ### Things SQLite can't do here
 
-- **Network drives.** SQLite relies on file locks, which SMB and NFS don't provide reliably, so a database on a network share can be corrupted. Keep `LOCALAI_DATA_DIR` on a local disk. Models can still live on a share, through `LOCALAI_MODELS_DIR`.
+- **Network drives.** The app won't open its database on one. See [Network drives](#network-drives) below.
 - **Several app processes on different machines.** See "Why SQLite" above.
+
+## Network drives
+
+The app won't start with its database on a network drive. It stops with a
+message saying to set `LOCALAI_DATA_DIR` to a folder on a local disk, and that
+the models can stay on the share through `LOCALAI_MODELS_DIR`. The check is in
+`services/network_drives.py`, and `Database.open()` makes it before it creates
+anything.
+
+### Why
+
+SQLite keeps two writers apart with a lock on the file. In WAL mode, it also
+keeps an index of the log in memory that every process using the file shares.
+[SQLite's documentation](https://www.sqlite.org/wal.html) says every process
+using a WAL database must be on the same computer, and that WAL doesn't work
+over a network filesystem.
+
+Measured on 2026-12-04, on Windows 10 (Python 3.12.10, SQLite 3.49.1) and its
+WSL 2 Ubuntu 24.04 (Python 3.12.3, SQLite 3.45.1), with the app's settings:
+1. One process held the write lock: `BEGIN IMMEDIATE` and an insert, held for 6 s.
+2. A second process tried to write, with a 0.5 s busy timeout.
+
+| The file is on | The two processes | The second writer |
+|---|---|---|
+| A local disk (NTFS, or ext4 in WSL) | Both on the same system | Refused after 0.5 s: `database is locked` |
+| An SMB share (`\localhost\C$`) | Both on Windows | Refused after 0.6 s: `database is locked` |
+| `/mnt/c` in WSL, which is 9p | Both in WSL | Refused after 0.5 s: `database is locked` |
+| `C:`, also seen as `/mnt/c` | WSL holds the lock, and Windows writes | **Got in at once, and its commit succeeded. Afterwards its row wasn't in the file**, and `PRAGMA integrity_check` still said `ok`. This happened in 3 runs out of 3. |
+| `C:`, also seen as `/mnt/c` | Windows holds the lock, and WSL opens the file | `disk I/O error` |
+
+- **On one computer, a share's lock holds.**
+- **Across the boundary, it doesn't.** Windows and WSL are two kernels, the way two computers on a share are. Each side's lock and log index are its own, so one side's write was lost without an error.
+- **SMB between two real computers** couldn't be tried here. It's the case SQLite's documentation warns about.
+
+Why refuse instead of warning:
+- **The loss is silent.** Nothing reports it, not even the integrity check, so a warning in a log would be the only sign.
+- **Two users of the file are easy to end up with:**
+  - a second copy of the app;
+  - or the app started from both Windows and WSL. The data folder defaults to the app's own folder, so both copies would use the same `localai.db`.
+
+### How a network drive is recognised
+
+Links are followed first, so a folder that leads to a share counts as the share.
+
+**Windows:** the type `GetDriveTypeW` gives the root of the file's drive. Remote (4) is refused. Measured on this machine:
+
+| Path | Drive type |
+|---|---|
+| `C:\Users` | Fixed (3) |
+| `\localhost\C$\Users`, an SMB share | Remote (4) |
+| `Q:\Users`, with `Q:` mapped to `\localhost\C$` | Remote (4). Following links turns it into `\localhost\C$\Users` first. |
+| `\wsl$\Ubuntu\tmp` and `\wsl.localhost\Ubuntu\home`, WSL's files | Remote (4) |
+| `\nosuchhost\share\x` | No root directory (1). It isn't refused, but creating the folder fails anyway. |
+
+**Linux:** the filesystem type of the mount that holds the file, from `/proc/self/mounts`. When mounts are nested, the deepest mount point that contains the path counts. These types are refused:
+
+| Type | What it is |
+|---|---|
+| `nfs`, `nfs4` | NFS shares |
+| `cifs`, `smb3` | Windows (SMB) shares. The kernel's SMB client registers both names. |
+| `9p` | How WSL 2 shows the Windows drives (`/mnt/c`, measured above). Virtual machines share their host's folders this way too. |
+
+- **In WSL, a local disk means Linux's own files,** such as a folder under your home folder.
+- **If the mounts can't be read, the path counts as local.**
+- **macOS isn't checked.**
