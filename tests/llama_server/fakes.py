@@ -3,7 +3,9 @@ tests in this folder.
 
 `FAKE_SERVER` stands in for llama-server, behaving as the real one did when
 tested: `/health` answers 503 while the model loads and 200 once it's ready, and
-a load failure logs `E` lines and exits with code 1. What each fake does is read
+a load failure logs `E` lines and exits with code 1. It counts a token a word,
+at `/tokenize` and in a reply's usage, and refuses a prompt longer than its
+context with the real one's error. What each fake does is read
 from its "model" file, and it records the arguments and environment it got, and
 every request it was sent (`last_request`). The fixtures that run it are in
 `conftest.py`."""
@@ -49,6 +51,7 @@ def value(flag):
     return args[args.index(flag) + 1] if flag in args else None
 
 model = value("--model")
+context = int(value("--ctx-size") or 262144)
 with open(model, encoding="utf-8") as file:
     behaviour = json.loads(file.read() or "{}")
 with open(model + ".launch.json", "w", encoding="utf-8") as record:
@@ -86,9 +89,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send(200, {"status": "ok"})
         elif self.path == "/props":
-            context = value("--ctx-size")
             self.send(200, {
-                "default_generation_settings": {"n_ctx": int(context) if context else 262144},
+                "default_generation_settings": {"n_ctx": context},
                 "total_slots": 4,
                 "modalities": {"vision": "--mmproj" in args},
                 "build_info": "b11960-fake",
@@ -100,6 +102,13 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         with open(model + ".requests.jsonl", "a", encoding="utf-8") as record:
             record.write(json.dumps({"path": self.path, "headers": dict(self.headers), "body": body.decode()}) + "\n")
+        if self.path in ("/apply-template", "/tokenize") and not behaviour.get("no_counting"):
+            request = json.loads(body)
+            if self.path == "/apply-template":
+                # No template: the messages' text, so that a token a word
+                # counts a prompt as the reply's usage does.
+                return self.send(200, {"prompt": " ".join(m["content"] for m in request["messages"])})
+            return self.send(200, {"tokens": list(range(len(request["content"].split())))})
         if self.path not in ("/v1/chat/completions", "/v1/completions"):
             return self.send(404, {"error": {"code": 404, "message": "File Not Found", "type": "not_found_error"}})
         if "reply_error" in behaviour:
@@ -126,6 +135,15 @@ class Handler(BaseHTTPRequestHandler):
         prompt = request.get("prompt") or " ".join(m["content"] for m in request.get("messages", []))
         usage = {"prompt_tokens": len(prompt.split()), "completion_tokens": len(thoughts) + len(words)}
         usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+        if usage["prompt_tokens"] > context:
+            message = "request (%d tokens) exceeds the available context size (%d tokens), try increasing it"
+            return self.send(400, {"error": {
+                "code": 400,
+                "message": message % (usage["prompt_tokens"], context),
+                "type": "exceed_context_size_error",
+                "n_prompt_tokens": usage["prompt_tokens"],
+                "n_ctx": context,
+            }})
         if not request.get("stream"):
             time.sleep(behaviour.get("word_seconds", 0) * len(words))
             message = {"role": "assistant", "content": " ".join(words)}

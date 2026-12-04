@@ -5,6 +5,9 @@ sends it on to llama-server as an OpenAI chat request, saves the exchange and
 returns llama-server's reply, streamed or not. The past conversations are at
 `/conversations`.
 
+When the history no longer leaves room for the reply in the model's context,
+its oldest turns are left out of what's sent (services/history_fit.py).
+
 Errors are in OpenAI's format, as at `/v1`: llama-server's own go back as they
 are, and nothing is saved, so the message can just be sent again. How a
 streamed reply that's cut short is kept is in docs/conversations.md."""
@@ -13,10 +16,11 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
+from typing import Any
 
 import anyio
 import httpx
@@ -38,6 +42,7 @@ from services.conversations import (
     new_conversation_id,
     now,
 )
+from services.history_fit import Fitted, Message, fit_history, reply_room
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +55,8 @@ async def chat(request: ChatRequest) -> Response:
     in that one. The reply is llama-server's chat completion with
     `conversation_id` added. The id is also in the `Conversation-Id` header,
     which is the only place it is when the reply is streamed (`"stream": true`).
+    `Conversation-Omitted-Messages` says how many of the oldest messages were
+    left out to fit the model's context: 0 when the whole history was sent.
 
     A conversation answers one message at a time: another sent to it while a
     reply is being written is refused with 409. If the conversation's model has
@@ -78,8 +85,13 @@ class _Turn:
     conversation_id: str
     server: ModelServer
     asked_at: str
+    # How many of the history's messages were left out of what was sent.
+    omitted: int
     # llama-server's reply, its status and headers in and its body not yet read.
     upstream: httpx.Response
+
+    def headers(self) -> dict[str, str]:
+        return {"Conversation-Id": self.conversation_id, "Conversation-Omitted-Messages": str(self.omitted)}
 
     async def save(self, reply: Reply) -> None:
         save = partial(
@@ -103,15 +115,55 @@ async def _send(request: ChatRequest, conversation_id: str) -> _Turn:
         history = await to_thread.run_sync(store.history, conversation_id)
     server = find_server(request.model or history.model)
 
-    messages = list(history.messages)
+    new: list[Message] = []
     if request.system is not None:
-        messages.append({"role": "system", "content": request.system})
-    messages.append({"role": "user", "content": request.content})
-    body = {**request.passed_on, "model": server.model_name, "messages": messages, "stream": request.stream}
+        new.append({"role": "system", "content": request.system})
+    new.append({"role": "user", "content": request.content})
+    fitted = await _fit(server, request.passed_on, history.messages, new)
+    body = {**request.passed_on, "model": server.model_name, "messages": fitted.messages, "stream": request.stream}
     upstream = await open_upstream(
         server, "/v1/chat/completions", json.dumps(body).encode(), {"content-type": "application/json"}
     )
-    return _Turn(request, conversation_id, server, asked_at, upstream)
+    return _Turn(request, conversation_id, server, asked_at, fitted.omitted, upstream)
+
+
+async def _fit(server: ModelServer, settings: dict[str, Any], history: list[Message], new: list[Message]) -> Fitted:
+    """The history, less its oldest turns if it doesn't leave room for the
+    reply in the context, with the new messages."""
+    whole = Fitted([*history, *new], 0)
+    context_size = server.loaded.context_size if server.loaded else None
+    if not history or context_size is None:
+        return whole
+    budget = context_size - reply_room(context_size, settings)
+    try:
+        return await fit_history(history, new, budget, partial(_count_tokens, server, settings))
+    except (httpx.HTTPError, ValueError, LookupError, TypeError) as error:
+        # Such as a build without these endpoints. The model then gets it all,
+        # and its own reply says if that's too long.
+        logger.warning("Couldn't count %s's prompt, so the whole history is sent: %s", server.model_name, error)
+        return whole
+
+
+async def _count_tokens(server: ModelServer, settings: Mapping[str, Any], messages: list[Message]) -> int:
+    """The prompt's length as llama-server counts a chat request's: the
+    messages laid out by the model's chat template, which the request's other
+    fields can change (`chat_template_kwargs`), then split into tokens as it
+    splits a prompt, with any special tokens the tokenizer adds, such as BOS.
+    Checked against the `prompt_tokens` of the same messages on b12359."""
+    template = await _ask(server, "/apply-template", {**settings, "messages": messages})
+    tokens = await _ask(server, "/tokenize", {"content": template["prompt"], "add_special": True})
+    return len(tokens["tokens"])
+
+
+async def _ask(server: ModelServer, path: str, payload: dict[str, Any]) -> Any:
+    upstream = await open_upstream(server, path, json.dumps(payload).encode(), {"content-type": "application/json"})
+    try:
+        data = await upstream.aread()
+    finally:
+        with anyio.CancelScope(shield=True):
+            await upstream.aclose()
+    upstream.raise_for_status()
+    return json.loads(data)
 
 
 async def _whole_reply(turn: _Turn) -> Response:
@@ -140,9 +192,7 @@ async def _whole_reply(turn: _Turn) -> Response:
             502, f"{turn.server.model_name}'s reply isn't a chat completion: {error}", "server_error"
         ) from error
     await turn.save(reply)
-    return JSONResponse(
-        {**completion, "conversation_id": turn.conversation_id}, headers={"Conversation-Id": turn.conversation_id}
-    )
+    return JSONResponse({**completion, "conversation_id": turn.conversation_id}, headers=turn.headers())
 
 
 class _StreamedReply:
@@ -172,7 +222,7 @@ class _StreamedReply:
 
     def response(self) -> StreamingResponse:
         upstream = self._turn.upstream
-        headers = {"Conversation-Id": self._turn.conversation_id}
+        headers = self._turn.headers()
         if "cache-control" in upstream.headers:
             headers["cache-control"] = upstream.headers["cache-control"]
         return StreamingResponse(

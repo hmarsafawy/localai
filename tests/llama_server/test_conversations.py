@@ -631,3 +631,133 @@ def test_when_nothing_came_there_is_no_reply(stream: bytes) -> None:
     recorder = ReplyRecorder()
     recorder.feed(stream)
     assert recorder.reply("stopped") is None
+
+
+# Fitting the history into the context. At a context of 40 and without a limit
+# on the reply, a quarter is kept for it: 40 // 4 = 10, which leaves 30 for the
+# prompt. A token a word, so each turn here is 10: a five-word message and the
+# fake's five-word reply.
+REPLY = "the reply has five words"
+
+
+def five_words(name: str) -> str:
+    return f"turn {name} has five words"
+
+
+def omitted(response: httpx.Response) -> int:
+    return int(response.headers["conversation-omitted-messages"])
+
+
+def requests_to(model: Path, path: str) -> list[dict[str, Any]]:
+    """The bodies of what llama-server was sent at `path`."""
+    lines = Path(f"{model}.requests.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(request["body"]) for request in map(json.loads, lines) if request["path"] == path]
+
+
+def test_the_oldest_turns_are_left_out_once_the_history_outgrows_the_context(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    model = library.add(reply=REPLY)
+    running(service, context_size=40)
+    first = send(api, five_words("one"))
+    conversation_id = first.json()["conversation_id"]
+    assert omitted(first) == 0
+    # A new conversation has no history to count.
+    assert requests_to(model, "/apply-template") == []
+
+    # 10 + 5, then 20 + 5, fit in 30.
+    for name in ("two", "three"):
+        assert omitted(send(api, five_words(name), conversation_id=conversation_id)) == 0
+    # 30 + 5 doesn't, so the first turn is left out: 20 + 5.
+    response = send(api, five_words("four"), conversation_id=conversation_id, temperature=0.5)
+    assert omitted(response) == 2
+    assert sent_messages(model) == [
+        user(five_words("two")),
+        assistant(REPLY),
+        user(five_words("three")),
+        assistant(REPLY),
+        user(five_words("four")),
+    ]
+    assert response.json()["usage"]["prompt_tokens"] == 25
+    # The conversation keeps them all.
+    assert conversation(api, conversation_id)["message_count"] == 8
+    # Counted as llama-server will read it: with the request's other fields,
+    # which can change the template, and the special tokens it adds.
+    assert requests_to(model, "/apply-template")[-1]["temperature"] == 0.5
+    assert all(request["add_special"] is True for request in requests_to(model, "/tokenize"))
+
+    # A reply limited to 20 tokens is kept 20, which leaves 20: the latest turn and the new message.
+    response = send(api, five_words("five"), conversation_id=conversation_id, max_tokens=20)
+    assert omitted(response) == 6
+    assert sent_messages(model) == [user(five_words("four")), assistant(REPLY), user(five_words("five"))]
+
+
+def test_the_system_prompt_and_the_new_message_are_always_sent(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    model = library.add(reply=REPLY)
+    running(service, context_size=40)
+    system = {"role": "system", "content": "Be brief."}
+    conversation_id = started(api, five_words("one"), system="Be brief.")
+    # 2 + 10 + 25 = 37 is more than 30, and 2 + 25 isn't.
+    long = " ".join(["word"] * 25)
+    response = send(api, long, conversation_id=conversation_id)
+    assert omitted(response) == 2
+    assert sent_messages(model) == [system, user(long)]
+
+    # 2 + 35 = 37 doesn't leave the reply its 10 even alone. It fits the
+    # context, though, so it goes without the history.
+    longer = " ".join(["word"] * 35)
+    response = send(api, longer, conversation_id=conversation_id)
+    assert response.status_code == 200, response.text
+    assert omitted(response) == 4
+    assert sent_messages(model) == [system, user(longer)]
+
+
+def test_a_message_longer_than_the_context_gets_llama_servers_error(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    model = library.add(reply=REPLY)
+    running(service, context_size=40)
+    conversation_id = started(api, five_words("one"))
+    too_long = " ".join(["word"] * 41)
+    response = send(api, too_long, conversation_id=conversation_id)
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "exceed_context_size_error"
+    # It went alone, and isn't saved.
+    assert sent_messages(model) == [user(too_long)]
+    assert conversation(api, conversation_id)["message_count"] == 2
+
+
+def test_a_streamed_reply_says_how_many_were_left_out_too(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    model = library.add(reply=REPLY)
+    # A quarter of 20 is 5, which leaves 15 for the prompt.
+    running(service, context_size=20)
+    conversation_id = started(api, five_words("one"))
+    # 10 + 5 is just 15.
+    assert omitted(send(api, five_words("two"), conversation_id=conversation_id)) == 0
+    body = {"conversation_id": conversation_id, "content": five_words("three"), "stream": True}
+    with api.stream("POST", "/chat", json=body) as response:
+        assert response.status_code == 200, response.read()
+        assert omitted(response) == 2
+        response.read()
+    assert sent_messages(model) == [user(five_words("two")), assistant(REPLY), user(five_words("three"))]
+
+
+def test_without_a_count_the_whole_history_is_sent(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    """As to a llama-server without `/apply-template`: its reply then says if
+    it's too long."""
+    model = library.add(reply=REPLY, no_counting=True)
+    running(service, context_size=40)
+    conversation_id = started(api, five_words("one"))
+    for name in ("two", "three"):
+        send(api, five_words(name), conversation_id=conversation_id)
+    # 30 + 5 would have left out the first turn.
+    response = send(api, five_words("four"), conversation_id=conversation_id)
+    assert response.status_code == 200, response.text
+    assert omitted(response) == 0
+    assert len(sent_messages(model)) == 7

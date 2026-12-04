@@ -38,17 +38,26 @@ POST /chat
 | `tools`, `functions` | Refused: the history has no place for a tool's result, so a conversation that called one couldn't go on. Use `/v1`. |
 | `stream` | True streams the reply as server-sent events, as `/v1` does (see [Streamed replies](#streamed-replies)). |
 
+The reply's headers:
+
+| Header | What it says |
+|---|---|
+| `Conversation-Id` | The conversation's id. |
+| `Conversation-Omitted-Messages` | How many of the oldest messages were left out of what the model was sent, to fit its context. 0 when the whole history went. |
+
 What llama-server is sent, every turn:
 1. the system prompt, if there is one;
-2. every earlier message, in order, with its role and text;
+2. every earlier message, in order, with its role and text, less the oldest
+   once they no longer fit (see below);
 3. the new message.
 
 A thinking model's reasoning is kept with its reply but not sent again. The
 chat templates of thinking models such as Qwen3 and DeepSeek-R1 leave earlier
 turns' thinking out anyway.
 
-For now the whole history goes every time. A conversation that grows past the
-model's context gets llama-server's error that the request exceeds it.
+Once the history no longer leaves room for the reply in the model's context,
+its oldest turns are left out of what's sent. The conversation keeps them. See
+[When the history outgrows the context](#when-the-history-outgrows-the-context).
 
 ### When it fails
 
@@ -115,6 +124,134 @@ Measured on b12359 with SmolLM2-135M, asking the same question twice:
 
 A build whose timings lack `cache_n` leaves `prompt_tokens` empty rather than
 count only part of the prompt.
+
+### When the history outgrows the context
+
+Every turn sends the whole history, so a long conversation fills the model's
+context in the end. Before it does, the oldest turns are left out of what's
+sent. The conversation keeps them, and `GET /conversations/{id}` still has
+every message. The `Conversation-Omitted-Messages` header says how many were
+left out. `services/history_fit.py` does it.
+
+**The budget.** The prompt can take the context, less the room kept for the
+reply:
+
+```
+budget = context − reply room
+```
+
+- **The context** is what llama-server loaded, `loaded.context_size` in
+  `GET /servers`. llama-server's 4 slots share one cache, so one request can
+  use all of it. For a 2,048-token context, b12359 logged
+  `n_ctx_slot = 2048, kv_unified = 'true'`.
+- **The reply room** is the limit the request sets on the reply, if it sets
+  one. That's the first of `n_predict`, `max_completion_tokens` and
+  `max_tokens` that's set, which is the order llama-server reads them in.
+  Measured on b12359:
+  - `max_tokens` 5 with `n_predict` 7 wrote 7 tokens;
+  - `max_tokens` 5 with `max_completion_tokens` 6 wrote 6;
+  - -1 in the first one set means no limit.
+- **Without a limit,** the reply room is a quarter of the context, up to
+  4,096 tokens:
+
+| Context | Reply room | Budget |
+|---|---|---|
+| 2,048 | 2,048 / 4 = 512 | 1,536 |
+| 16,384 | 16,384 / 4 = 4,096 | 12,288 |
+| 262,144 | 4,096 | 258,048 |
+
+Why it's worked out this way:
+- **The room has to be kept.** llama-server doesn't drop the start of the
+  context to make room: a reply stops where the context ends. Measured: a
+  1,931-token prompt in a 2,048-token context, with no limit, got a 117-token
+  reply that ended with `finish_reason` `length` (1,931 + 117 = 2,048).
+- **A quarter** keeps three quarters of a small context for the history.
+- **4,096 tokens** is about 3,000 English words, at 0.75 words a token. That's
+  room for a long answer, or for a thinking model's reasoning and its answer.
+- **The two meet at 16,384,** the context the app rates models for.
+- **It's room kept, not a limit.** When the history is shorter, the reply
+  can run on until the context is full.
+- **A limit as big as the context** leaves no room for any of the history, so
+  every earlier turn is left out. llama-server still takes it: b12359 accepted
+  `max_tokens` 5,000 with a 2,048-token context, and stopped at the context's
+  end.
+
+**Counting the prompt.** The prompt is counted as llama-server will read it,
+with the model's own template and tokenizer:
+1. `POST /apply-template` lays the messages out with the model's chat
+   template. It's sent the request's other fields too, since some of them
+   change the template, such as `chat_template_kwargs`.
+2. `POST /tokenize` splits that into tokens. It's sent `add_special: true`,
+   because that's how llama-server splits a chat request's prompt. So the
+   count includes any special tokens, such as BOS, that the model's tokenizer
+   adds itself.
+
+Checked on b12359, against the `prompt_tokens` llama-server reported for the
+same messages:
+
+| Model | Messages | Counted | `prompt_tokens` |
+|---|---|---|---|
+| SmolLM2-135M | 2 | 24 | 24 |
+| SmolLM2-135M | 4 | 55 | 55 |
+| LFM3-1.7B | 1 | 11 | 11 |
+| LFM3-1.7B | 4 | 44 | 44 |
+
+Counting a 122-message chat of 3,122 tokens took about 13 ms, on the CPU.
+
+If the count fails, as on a llama-server without these endpoints, the whole
+history is sent, and llama-server's reply says if it's too long.
+
+**What's left out.** Whole turns, oldest first. A turn is a user message and
+the reply after it, so the roles still take turns: some chat templates, such
+as Mistral's and Gemma's, refuse a history where they don't. The system prompt
+and the new message are always sent.
+- **The fewest turns** that make the prompt fit the budget are left out.
+- **The prompt is counted whole each time,** because the template adds tokens
+  around every message. With SmolLM2, a system prompt and a new message
+  counted 22 tokens, and one turn more added 50.
+- **Leaving out more turns never makes the prompt longer,** so the fewest are
+  found by halving: 1 count when it all fits, and 1 + ⌈log₂(turns)⌉ when it
+  doesn't. For 60 turns that's 7 counts, about 90 ms at 13 ms each.
+- **When the system prompt and the new message don't fit even alone,** every
+  earlier turn is left out and they're sent anyway:
+  - if they fit the context, the model replies, with less room than the reply
+    would have been kept;
+  - if they don't, llama-server refuses with 400 `exceed_context_size_error`,
+    which is passed on, and nothing is saved.
+
+**Worked example,** measured through the app with SmolLM2-135M launched with
+`context_size` 2,048. Every message was a note of about 220 words, with
+`max_tokens` 100:
+- **The budget** is 2,048 − 100 = 1,948.
+- **A turn** took 324 tokens: the note, laid out by the template, and a
+  100-token reply. The first was 304, since its reply ended at 81 tokens.
+- **The first message's prompt** was 243 tokens. That's the note, plus the
+  system prompt SmolLM2's template adds when there's none.
+
+| Turn | Earlier turns sent | Messages left out | `prompt_tokens` |
+|---|---|---|---|
+| 1 | — | 0 | 243 |
+| 2 | 1 | 0 | 243 + 304 = 547 |
+| 6 | 5 | 0 | 243 + 304 + 4 × 324 = 1,843 |
+| 7 | 5 of 6 | 2 | 243 + 5 × 324 = 1,863 |
+| 8 | 5 of 7 | 4 | 1,863 |
+| 9 | 5 of 8 | 6 | 1,863 |
+
+How the left-out turns were decided:
+- **At turn 7,** all 6 turns would have made 1,843 + 324 = 2,167, which is
+  over 1,948. Leaving out the first (304) made 1,863, which fits.
+- **From then on,** 6 turns make 243 + 6 × 324 = 2,187, which doesn't fit,
+  and 5 do. So each new turn pushes the oldest one out.
+- **The conversation still had all 18 messages** after turn 9.
+
+Counting cost about 20 ms a count here, through the app:
+- turns 2–6 took 233–248 ms, with one count each;
+- turns 7–9 took 306–309 ms, with 4 counts each: the first, then 3 to halve
+  over 6 to 8 turns (⌈log₂ 6⌉ = ⌈log₂ 8⌉ = 3).
+
+A message of 2,455 tokens on its own got llama-server's 400 ("request (2455
+tokens) exceeds the available context size (2048 tokens)"). Nothing was
+saved.
 
 ## What's kept
 
