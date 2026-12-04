@@ -36,7 +36,7 @@ POST /chat
 | Anything else | Passed on to llama-server as it is, such as `temperature`, `max_tokens` or `seed`. |
 | `messages`, `prompt` | Refused: the conversation supplies the messages. |
 | `tools`, `functions` | Refused: the history has no place for a tool's result, so a conversation that called one couldn't go on. Use `/v1`. |
-| `stream` | Refused when true, for now. Use `/v1` to stream. |
+| `stream` | True streams the reply as server-sent events, as `/v1` does (see [Streamed replies](#streamed-replies)). |
 
 What llama-server is sent, every turn:
 1. the system prompt, if there is one;
@@ -52,8 +52,9 @@ model's context gets llama-server's error that the request exceeds it.
 
 ### When it fails
 
-Nothing is saved when a message fails, so it can be sent again as it is.
-Errors are in OpenAI's format, `{"error": {"message", "type", "code"}}`, as at
+Nothing is saved when a message fails, so it can be sent again as it is. The
+one exception is a streamed reply that's cut short once it has begun (see
+[Streamed replies](#streamed-replies)). Errors are in OpenAI's format, `{"error": {"message", "type", "code"}}`, as at
 `/v1`, except that a body that isn't valid gets FastAPI's 422.
 
 | Status, `code` | When |
@@ -74,8 +75,46 @@ the same history, without the other. They'd then be saved one after the other
 as if the second had seen the first, and the model would be sent that history
 from then on.
 
-A client that leaves before a reply comes doesn't stop it. The reply is
-written and saved, and is in `GET /conversations/{id}`.
+A new conversation is held too, from the moment its id is made, since a
+streamed reply's headers give the id out before the turn is saved.
+
+A client that leaves before a reply that isn't streamed comes doesn't stop it.
+The reply is written and saved, and is in `GET /conversations/{id}`.
+
+### Streamed replies
+
+With `"stream": true`, llama-server's events are passed on as they come,
+unchanged. The conversation's id is only in the `Conversation-Id` header,
+since an extra event in the stream would trip OpenAI's client libraries. The
+reply is saved when the stream ends, and the conversation is let go before the
+client sees the end, so the next message can follow at once.
+
+How it's saved depends on how the stream ended:
+
+| How it ended | What's saved | `finish_reason` |
+|---|---|---|
+| The model finished | The whole reply | The model's: `stop` or `length` |
+| The client left | What had come. Closing the connection to llama-server also stops it generating, as the Stop button does in a chat app. | `stopped` |
+| llama-server stopped partway, as in a crash | What had come | `interrupted` |
+| It ended before any of the reply came | Nothing, not even the message, so it can be sent again | |
+
+A reply cut short is kept because the client has seen that much. A turn with
+no reply at all isn't, since a history with two user messages in a row breaks
+some chat templates.
+
+The token counts come from llama-server's last chunks. It sends `usage` only
+when the request asks for it, with `"stream_options": {"include_usage": true}`.
+Otherwise the counts come from the `timings` in its last chunk, which b12359
+sends by default:
+- **`completion_tokens`** is `predicted_n`.
+- **`prompt_tokens`** is `cache_n + prompt_n`. llama-server reuses the part of a prompt it has seen before from its cache (`cache_n`) and reads only the rest (`prompt_n`), so neither alone is the whole prompt.
+
+Measured on b12359 with SmolLM2-135M, asking the same question twice:
+- the first time, `cache_n` 0 + `prompt_n` 32 = 32;
+- the second time, `cache_n` 31 + `prompt_n` 1 = 32, which is the 32 that `usage.prompt_tokens` reported.
+
+A build whose timings lack `cache_n` leaves `prompt_tokens` empty rather than
+count only part of the prompt.
 
 ## What's kept
 
@@ -95,7 +134,7 @@ Each message has:
 - **when it was sent:** a user's message when the app got it, a reply when it was saved;
 - and on replies, as llama-server reported them:
   - **`model`:** the model that wrote it;
-  - **`finish_reason`:** `stop` when the model ended the reply, `length` when it hit `max_tokens` or the end of the context;
+  - **`finish_reason`:** `stop` when the model ended the reply, `length` when it hit `max_tokens` or the end of the context. A streamed reply cut short is `stopped` or `interrupted` (see above);
   - **`prompt_tokens`:** the whole prompt the model read: the system prompt, the history and the new message, laid out by the model's chat template;
   - **`completion_tokens`:** the reply's length in tokens.
 

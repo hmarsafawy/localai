@@ -30,7 +30,9 @@ class Message(BaseModel):
     # The rest are set on replies only.
     model: str | None = None
     # llama-server's: "stop" when the model ended the reply, "length" when it
-    # hit `max_tokens` or the end of the context.
+    # hit `max_tokens` or the end of the context. A streamed reply cut short is
+    # "stopped" when the client left, and "interrupted" when llama-server
+    # stopped partway.
     finish_reason: str | None = None
     # The tokens llama-server read (the whole history), and the reply's.
     prompt_tokens: int | None = None

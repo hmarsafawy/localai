@@ -2,7 +2,9 @@
 
 - A turn is saved whole, in one transaction: the user's message and the reply
   together, and the conversation too when it's new. A reply that failed saves
-  nothing, so the client can just send the message again.
+  nothing, so the client can just send the message again. A streamed reply
+  that's cut short is kept as far as it got (`ReplyRecorder`), since the client
+  has seen that much.
 - One reply at a time per conversation. A second message sent while the first is
   being answered would be answered from the same history, and the two exchanges
   would then be stored one after the other as if the second had seen the first.
@@ -10,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import uuid
@@ -69,6 +72,87 @@ class Reply:
         )
 
 
+class ReplyRecorder:
+    """Reads a streamed reply as it's passed on to the client, so it can be
+    saved once it ends.
+
+    llama-server streams server-sent events: a `data:` line for each piece of
+    the reply, holding a chat completion chunk, then `data: [DONE]`. A piece of
+    the stream can end partway through a line, so the rest of a line is kept
+    until the next piece completes it."""
+
+    def __init__(self) -> None:
+        self._partial_line = b""
+        self._content: list[str] = []
+        self._reasoning: list[str] = []
+        self.finish_reason: str | None = None
+        self._usage: dict[str, Any] = {}
+        self._timings: dict[str, Any] = {}
+
+    def feed(self, data: bytes) -> None:
+        *lines, self._partial_line = (self._partial_line + data).split(b"\n")
+        for line in lines:
+            self._read(line.rstrip(b"\r"))
+
+    def _read(self, line: bytes) -> None:
+        # Anything else is the blank line between events, or a comment.
+        if not line.startswith(b"data:"):
+            return
+        try:
+            chunk = json.loads(line.removeprefix(b"data:"))
+        except ValueError:
+            # `[DONE]`, or something that isn't a chunk.
+            return
+        if not isinstance(chunk, dict):
+            return
+        choices = chunk.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            delta = choices[0].get("delta")
+            if isinstance(delta, dict):
+                if isinstance(content := delta.get("content"), str):
+                    self._content.append(content)
+                if isinstance(reasoning := delta.get("reasoning_content"), str):
+                    self._reasoning.append(reasoning)
+            if isinstance(finish_reason := choices[0].get("finish_reason"), str):
+                self.finish_reason = finish_reason
+        if isinstance(usage := chunk.get("usage"), dict):
+            self._usage = usage
+        if isinstance(timings := chunk.get("timings"), dict):
+            self._timings = timings
+
+    def reply(self, unfinished: str) -> Reply | None:
+        """What came, as a reply. If the model didn't finish it, `unfinished`
+        is its finish_reason, and if nothing came either, there's no reply."""
+        content = "".join(self._content)
+        reasoning = "".join(self._reasoning)
+        if self.finish_reason is None and not content and not reasoning:
+            return None
+        prompt_tokens, completion_tokens = self._token_counts()
+        return Reply(
+            content=content,
+            reasoning=reasoning or None,
+            finish_reason=self.finish_reason or unfinished,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+
+    def _token_counts(self) -> tuple[int | None, int | None]:
+        """From `usage`, which llama-server streams only when the client asks
+        for it (`stream_options.include_usage`), or else from the `timings` in
+        its last chunk. Those split the prompt into the tokens it found in its
+        cache (`cache_n`) and those it read (`prompt_n`), so the whole prompt is
+        their sum. Both were checked against `usage` on b12359: 31 + 1 = 32."""
+        prompt = _of_type(self._usage.get("prompt_tokens"), int)
+        completion = _of_type(self._usage.get("completion_tokens"), int)
+        cached = _of_type(self._timings.get("cache_n"), int)
+        read = _of_type(self._timings.get("prompt_n"), int)
+        if prompt is None and cached is not None and read is not None:
+            prompt = cached + read
+        if completion is None:
+            completion = _of_type(self._timings.get("predicted_n"), int)
+        return prompt, completion
+
+
 @dataclass(frozen=True)
 class History:
     # The model that replied last, if any did.
@@ -77,6 +161,10 @@ class History:
     # left out, as thinking models' chat templates (Qwen3's, DeepSeek-R1's)
     # leave earlier turns' thinking out anyway.
     messages: list[dict[str, str]] = field(default_factory=list)
+
+
+def new_conversation_id() -> str:
+    return uuid.uuid4().hex
 
 
 def now() -> str:
@@ -135,20 +223,20 @@ class ConversationStore:
 
     def save_turn(
         self,
-        conversation_id: str | None,
+        conversation_id: str,
         *,
+        new: bool,
         model: str,
         system: str | None,
         message: str,
         asked_at: str,
         reply: Reply,
-    ) -> str:
-        """Saves the user's message and the reply, starting a conversation if
-        `conversation_id` is None, and returns the conversation's id."""
+    ) -> None:
+        """Saves the user's message and the reply, starting the conversation if
+        it's `new`."""
         replied_at = now()
         with self._db.transaction() as connection:
-            if conversation_id is None:
-                conversation_id = uuid.uuid4().hex
+            if new:
                 connection.execute(
                     "INSERT INTO conversations (id, title, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                     (conversation_id, title_from(message), model, asked_at, replied_at),
@@ -175,7 +263,6 @@ class ConversationStore:
                 prompt_tokens=reply.prompt_tokens,
                 completion_tokens=reply.completion_tokens,
             )
-        return conversation_id
 
     def summaries(self, limit: int = 50, offset: int = 0) -> list[ConversationSummary]:
         """Newest first: the one replied to last at the top. The count comes

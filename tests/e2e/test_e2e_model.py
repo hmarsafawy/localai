@@ -161,6 +161,32 @@ def test_chat_sends_the_conversation_so_far(client: httpx.Client, gguf_server: d
     assert client.delete(f"/conversations/{conversation_id}", headers=AUTH).status_code == 204
 
 
+def test_a_streamed_chat_reply_is_saved_as_it_came(client: httpx.Client, gguf_server: dict[str, Any]) -> None:
+    settings = {"temperature": 0, "seed": 1, "max_tokens": 32}
+    body = {"model": gguf_server["model_name"], "content": "Name three fruits.", "stream": True, **settings}
+    pieces: list[str] = []
+    with client.stream("POST", "/chat", headers=AUTH, json=body) as response:
+        assert response.status_code == 200, response.read()
+        conversation_id = response.headers["conversation-id"]
+        for line in response.iter_lines():
+            if line.startswith("data: ") and line != "data: [DONE]":
+                choices = json.loads(line.removeprefix("data: "))["choices"]
+                if choices:
+                    pieces.append(choices[0]["delta"].get("content") or "")
+    reply = client.get(f"/conversations/{conversation_id}", headers=AUTH).json()["messages"][1]
+    assert reply["content"] == "".join(pieces)
+    assert reply["finish_reason"] in ("stop", "length")
+    # From llama-server's timings, since the request didn't ask for usage.
+    assert reply["prompt_tokens"] > 0
+    assert 0 < reply["completion_tokens"] <= settings["max_tokens"]
+    # Saved and let go before the stream ended, so the next message can follow at once.
+    following = client.post(
+        "/chat", headers=AUTH, json={"conversation_id": conversation_id, "content": "And three more?", **settings}
+    )
+    assert following.status_code == 200, following.text
+    assert client.delete(f"/conversations/{conversation_id}", headers=AUTH).status_code == 204
+
+
 def test_plain_completions_go_through_too(client: httpx.Client, gguf_server: dict[str, Any]) -> None:
     body = {"model": gguf_server["model_name"], "prompt": "The capital of France is", "max_tokens": 8, "temperature": 0}
     response = client.post("/v1/completions", headers=AUTH, json=body)

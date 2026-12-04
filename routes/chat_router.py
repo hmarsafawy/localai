@@ -2,23 +2,30 @@
 
 The client sends only the new message. The app adds the conversation's history,
 sends it on to llama-server as an OpenAI chat request, saves the exchange and
-returns llama-server's reply. The past conversations are at `/conversations`.
+returns llama-server's reply, streamed or not. The past conversations are at
+`/conversations`.
 
 Errors are in OpenAI's format, as at `/v1`: llama-server's own go back as they
-are, and nothing is saved, so the message can just be sent again."""
+are, and nothing is saved, so the message can just be sent again. How a
+streamed reply that's cut short is kept is in docs/conversations.md."""
 
 from __future__ import annotations
 
 import json
+import logging
+from collections.abc import AsyncIterator
 from contextlib import ExitStack
+from dataclasses import dataclass
 from functools import partial
 
 import anyio
 import httpx
 from anyio import to_thread
 from fastapi import APIRouter, Depends
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 
+from models.servers import ModelServer
 from routes.inference_router import OpenAIError, find_server, open_upstream, require_api_key
 from schemas.conversations import ChatRequest
 from services.conversations import (
@@ -26,9 +33,13 @@ from services.conversations import (
     ConversationNotFoundError,
     History,
     Reply,
+    ReplyRecorder,
     conversation_store as store,
+    new_conversation_id,
     now,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(dependencies=[Depends(require_api_key)])
 
@@ -37,45 +48,81 @@ router = APIRouter(dependencies=[Depends(require_api_key)])
 async def chat(request: ChatRequest) -> Response:
     """Replies to `content`, in a new conversation or, with `conversation_id`,
     in that one. The reply is llama-server's chat completion with
-    `conversation_id` added, which is also in the `Conversation-Id` header.
+    `conversation_id` added. The id is also in the `Conversation-Id` header,
+    which is the only place it is when the reply is streamed (`"stream": true`).
 
     A conversation answers one message at a time: another sent to it while a
     reply is being written is refused with 409. If the conversation's model has
     been stopped, the reply says which are running; send one as `model`."""
+    conversation_id = request.conversation_id or new_conversation_id()
     try:
         with ExitStack() as held:
-            if request.conversation_id is not None:
-                held.enter_context(store.hold(request.conversation_id))
-            return await _reply(request)
+            # A new one too: a streamed reply's headers give its id away before
+            # it's saved.
+            held.enter_context(store.hold(conversation_id))
+            turn = await _send(request, conversation_id)
+            if request.stream and turn.upstream.is_success:
+                # From here the stream holds the conversation, until it has
+                # saved the reply.
+                return _StreamedReply(turn, held.pop_all()).response()
+            return await _whole_reply(turn)
     except ConversationNotFoundError as error:
         raise OpenAIError(404, str(error), code="conversation_not_found") from error
     except ConversationBusyError as error:
         raise OpenAIError(409, str(error), code="conversation_busy") from error
 
 
-async def _reply(request: ChatRequest) -> Response:
+@dataclass
+class _Turn:
+    request: ChatRequest
+    conversation_id: str
+    server: ModelServer
+    asked_at: str
+    # llama-server's reply, its status and headers in and its body not yet read.
+    upstream: httpx.Response
+
+    async def save(self, reply: Reply) -> None:
+        save = partial(
+            store.save_turn,
+            self.conversation_id,
+            new=self.request.conversation_id is None,
+            model=self.server.model_name,
+            system=self.request.system,
+            message=self.request.content,
+            asked_at=self.asked_at,
+            reply=reply,
+        )
+        await to_thread.run_sync(save)
+
+
+async def _send(request: ChatRequest, conversation_id: str) -> _Turn:
     asked_at = now()
     if request.conversation_id is None:
         history = History(model=None)
     else:
-        history = await to_thread.run_sync(store.history, request.conversation_id)
+        history = await to_thread.run_sync(store.history, conversation_id)
     server = find_server(request.model or history.model)
 
     messages = list(history.messages)
     if request.system is not None:
         messages.append({"role": "system", "content": request.system})
     messages.append({"role": "user", "content": request.content})
-    body = {**request.passed_on, "model": server.model_name, "messages": messages, "stream": False}
-
+    body = {**request.passed_on, "model": server.model_name, "messages": messages, "stream": request.stream}
     upstream = await open_upstream(
         server, "/v1/chat/completions", json.dumps(body).encode(), {"content-type": "application/json"}
     )
+    return _Turn(request, conversation_id, server, asked_at, upstream)
+
+
+async def _whole_reply(turn: _Turn) -> Response:
+    """A reply that isn't streamed, or an error, streamed or not."""
+    upstream = turn.upstream
     try:
         data = await upstream.aread()
     except httpx.HTTPError as error:
         raise OpenAIError(
             502,
-            f"{server.model_name} stopped before it finished replying: {error}",
+            f"{turn.server.model_name} stopped before it finished replying: {error}",
             "server_error",
             "model_unavailable",
         ) from error
@@ -90,19 +137,80 @@ async def _reply(request: ChatRequest) -> Response:
         reply = Reply.from_completion(completion)
     except ValueError as error:
         raise OpenAIError(
-            502, f"{server.model_name}'s reply isn't a chat completion: {error}", "server_error"
+            502, f"{turn.server.model_name}'s reply isn't a chat completion: {error}", "server_error"
         ) from error
-
-    save = partial(
-        store.save_turn,
-        request.conversation_id,
-        model=server.model_name,
-        system=request.system,
-        message=request.content,
-        asked_at=asked_at,
-        reply=reply,
-    )
-    conversation_id = await to_thread.run_sync(save)
+    await turn.save(reply)
     return JSONResponse(
-        {**completion, "conversation_id": conversation_id}, headers={"Conversation-Id": conversation_id}
+        {**completion, "conversation_id": turn.conversation_id}, headers={"Conversation-Id": turn.conversation_id}
     )
+
+
+class _StreamedReply:
+    """Passes llama-server's streamed reply on as it comes, unchanged, and
+    saves it once it ends, however it ends:
+    - the model finished: with the model's `finish_reason`;
+    - the client left: what came, as `stopped`, and closing the connection to
+      llama-server stops it generating;
+    - llama-server stopped partway: what came, as `interrupted`.
+
+    The id goes in the `Conversation-Id` header only: an extra event in the
+    stream would trip OpenAI's client libraries.
+
+    `_finish` saves it, once, from whichever runs first: the end of the stream,
+    or the response's background task. Starlette runs that after a client has
+    left while a chunk was being sent to it, which leaves the stream stopped at
+    its `yield`."""
+
+    def __init__(self, turn: _Turn, held: ExitStack) -> None:
+        self._turn = turn
+        self._held = held
+        self._recorder = ReplyRecorder()
+        # How it ended, if the model didn't say: the client left, unless the
+        # stream comes to an end first.
+        self._unfinished = "stopped"
+        self._finished = False
+
+    def response(self) -> StreamingResponse:
+        upstream = self._turn.upstream
+        headers = {"Conversation-Id": self._turn.conversation_id}
+        if "cache-control" in upstream.headers:
+            headers["cache-control"] = upstream.headers["cache-control"]
+        return StreamingResponse(
+            self._relay(),
+            status_code=upstream.status_code,
+            headers=headers,
+            media_type=upstream.headers.get("content-type"),
+            background=BackgroundTask(self._finish),
+        )
+
+    async def _relay(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._turn.upstream.aiter_bytes():
+                self._recorder.feed(chunk)
+                yield chunk
+            # It ended on its own. Unless the model sent a finish_reason, the
+            # server stopped partway.
+            self._unfinished = "interrupted"
+        except httpx.HTTPError as error:
+            logger.warning("%s stopped partway through a reply: %s", self._turn.server.model_name, error)
+            self._unfinished = "interrupted"
+        finally:
+            # A client that leaves while this waits for a chunk gets here
+            # cancelled, which mustn't stop the saving.
+            with anyio.CancelScope(shield=True):
+                await self._finish()
+
+    async def _finish(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            await self._turn.upstream.aclose()
+            reply = self._recorder.reply(self._unfinished)
+            if reply is not None:
+                await self._turn.save(reply)
+        except Exception:
+            # The reply has gone to the client already, so all that can be done is say so.
+            logger.exception("Couldn't save the reply to conversation %s", self._turn.conversation_id)
+        finally:
+            self._held.close()

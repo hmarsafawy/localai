@@ -1284,8 +1284,8 @@ def test_a_streamed_reply_streams(api: TestClient, service: LlamaServerService, 
         assert response.headers["cache-control"] == "no-cache"
         events = [line for line in response.iter_lines() if line]
     assert events[-1] == "data: [DONE]"
-    words = [json.loads(event.removeprefix("data: "))["choices"][0]["delta"]["content"] for event in events[:-1]]
-    assert "".join(words) == "one two three "
+    deltas = [json.loads(event.removeprefix("data: "))["choices"][0]["delta"] for event in events[:-1]]
+    assert "".join(delta.get("content", "") for delta in deltas) == "one two three "
 
 
 def test_completions_are_served_too(api: TestClient, service: LlamaServerService, library: FakeLibrary) -> None:

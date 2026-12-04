@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 import routes.inference_router as inference_router
-from services.conversations import Reply, conversation_store, title_from
+from models.conversations import Conversation
+from services.conversations import (
+    ConversationBusyError,
+    ConversationNotFoundError,
+    Reply,
+    ReplyRecorder,
+    conversation_store,
+    title_from,
+)
 from services.database import database
 from services.llama_servers import LlamaServerService
 from tests.llama_server.fakes import FakeLibrary, app_served, last_request, local_proxy, running
@@ -240,24 +249,61 @@ def test_a_conversation_replies_to_one_message_at_a_time(
     assert send(api, "Again", conversation_id=conversation_id).status_code == 200
 
 
-def test_a_client_that_leaves_doesnt_lose_the_reply(
-    service: LlamaServerService, library: FakeLibrary, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A reply that isn't streamed is written and saved whole even so, and
-    can be read later."""
+@pytest.fixture
+def served(service: LlamaServerService, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """The app at a real address, running `service`'s models: only a real
+    server sees a client leave. Yields its URL."""
     monkeypatch.setattr(inference_router, "servers", service)
     monkeypatch.setattr(inference_router, "proxy", local_proxy())
     monkeypatch.delenv("LOCALAI_API_KEY", raising=False)
+    with app_served() as url:
+        yield url
+
+
+def eventually[T](check: Callable[[], T | None], timeout: float = 5) -> T:
+    """What `check` returns once it's something, for what the app does after
+    the client has gone."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := check():
+            return result
+        time.sleep(0.02)
+    raise AssertionError(f"{check.__name__} didn't come true within {timeout} s")
+
+
+def saved(conversation_id: str) -> Callable[[], Conversation | None]:
+    def conversation_saved() -> Conversation | None:
+        try:
+            return conversation_store.get(conversation_id)
+        except ConversationNotFoundError:
+            return None
+
+    return conversation_saved
+
+
+def let_go(conversation_id: str) -> Callable[[], bool]:
+    def conversation_let_go() -> bool:
+        try:
+            with conversation_store.hold(conversation_id):
+                return True
+        except ConversationBusyError:
+            return False
+
+    return conversation_let_go
+
+
+def test_a_client_that_leaves_doesnt_lose_the_reply(
+    served: str, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    """A reply that isn't streamed is written and saved whole even so, and
+    can be read later."""
     # 5 words at 0.2 s each: a reply that takes a second.
     library.add(reply="one two three four five", word_seconds=0.2)
     running(service)
-    with app_served() as url, httpx.Client(trust_env=False, timeout=httpx.Timeout(5, read=0.3)) as client:
+    with httpx.Client(trust_env=False, timeout=httpx.Timeout(5, read=0.3)) as client:
         with pytest.raises(httpx.ReadTimeout):
-            client.post(f"{url}/chat", json={"content": "Count to five"})
-        deadline = time.monotonic() + 5
-        while not conversation_store.summaries() and time.monotonic() < deadline:
-            time.sleep(0.02)
-    [summary] = conversation_store.summaries()
+            client.post(f"{served}/chat", json={"content": "Count to five"})
+    [summary] = eventually(conversation_store.summaries)
     assert summary.message_count == 2
     assert conversation_store.history(summary.id).messages[1] == assistant("one two three four five")
 
@@ -315,7 +361,6 @@ def test_other_fields_go_on_to_llama_server(api: TestClient, service: LlamaServe
         ({"content": "Hello", "messages": [user("Hello")]}, "`messages` can't be sent to /chat"),
         ({"content": "Hello", "prompt": "Hello"}, "`prompt` can't be sent to /chat"),
         ({"content": "Hello", "tools": []}, "`tools` can't be sent to /chat"),
-        ({"content": "Hello", "stream": True}, "/chat doesn't stream yet"),
         ({"content": " \n "}, "The message is empty."),
         ({}, "Field required"),
     ],
@@ -395,3 +440,194 @@ def test_a_reply_is_read_from_llama_servers_completion(completion: dict, reply: 
 def test_what_isnt_a_completion_is_refused(completion: Any) -> None:
     with pytest.raises(ValueError):
         Reply.from_completion(completion)
+
+
+# Streamed replies
+
+
+def streamed(api: TestClient, content: str, **fields: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Sends a message with `"stream": true`. Returns the conversation's id and
+    the chunks that came, before `[DONE]`."""
+    with api.stream("POST", "/chat", json={"content": content, "stream": True, **fields}) as response:
+        assert response.status_code == 200, response.read()
+        assert response.headers["content-type"].startswith("text/event-stream")
+        lines = [line for line in response.iter_lines() if line]
+    assert lines[-1] == "data: [DONE]"
+    return response.headers["conversation-id"], [json.loads(line.removeprefix("data: ")) for line in lines[:-1]]
+
+
+def test_a_streamed_reply_is_passed_on_and_saved(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    model = library.add(reply="Hello Sam", reasoning="They said their name.")
+    server = running(service)
+    conversation_id, chunks = streamed(api, "My name is Sam.")
+    assert json.loads(last_request(model)["body"])["stream"] is True
+    # As llama-server sent them: the id is only in the header.
+    assert all("conversation_id" not in chunk for chunk in chunks)
+    assert "".join(chunk["choices"][0]["delta"].get("content", "") for chunk in chunks) == "Hello Sam "
+
+    question, answer = conversation(api, conversation_id)["messages"]
+    assert (question["role"], question["content"]) == ("user", "My name is Sam.")
+    assert (answer["content"], answer["reasoning"]) == ("Hello Sam ", "They said their name. ")
+    assert (answer["model"], answer["finish_reason"]) == (server.model_name, "stop")
+    # From the last chunk's timings, a token a word: the prompt's 1 found in
+    # the cache and 3 read, and the reply's 4 thoughts and 2 words.
+    assert (answer["prompt_tokens"], answer["completion_tokens"]) == (4, 6)
+
+    send(api, "What is my name?", conversation_id=conversation_id)
+    assert sent_messages(model) == [user("My name is Sam."), assistant("Hello Sam "), user("What is my name?")]
+
+
+def test_usage_is_passed_on_when_the_client_asks_for_it(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    library.add(reply="Hi")
+    running(service)
+    conversation_id, chunks = streamed(api, "Hello there", stream_options={"include_usage": True})
+    assert chunks[-1]["choices"] == []
+    assert chunks[-1]["usage"]["prompt_tokens"] == 2
+    reply = conversation(api, conversation_id)["messages"][1]
+    assert (reply["prompt_tokens"], reply["completion_tokens"]) == (2, 1)
+
+
+def test_a_streamed_request_that_fails_gets_the_error_and_saves_nothing(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    library.add(reply_error="the request exceeds the available context size")
+    running(service)
+    response = send(api, "Hello", stream=True)
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == "the request exceeds the available context size"
+    assert api.get("/conversations").json() == []
+
+
+def test_a_conversation_is_held_until_its_streamed_reply_is_saved(
+    served: str, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    library.add(reply=" ".join(["word"] * 20), word_seconds=0.05)
+    running(service)
+    with httpx.Client(trust_env=False) as client:
+        with client.stream("POST", f"{served}/chat", json={"content": "Count", "stream": True}) as response:
+            conversation_id = response.headers["conversation-id"]
+            # Before it's saved, even: a new conversation is held too.
+            again = client.post(f"{served}/chat", json={"conversation_id": conversation_id, "content": "Again"})
+            assert again.status_code == 409
+            assert again.json()["error"]["code"] == "conversation_busy"
+            response.read()
+        # The stream ends once the reply is saved and the conversation let go.
+        again = client.post(f"{served}/chat", json={"conversation_id": conversation_id, "content": "Again"})
+        assert again.status_code == 200, again.text
+
+
+def test_a_client_that_leaves_keeps_what_came_as_stopped(
+    served: str, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    # 200 words at 0.05 s each: a reply that takes 10 seconds.
+    model = library.add(reply=" ".join(f"word{number}" for number in range(200)), word_seconds=0.05)
+    running(service)
+    with httpx.Client(trust_env=False) as client:
+        with client.stream("POST", f"{served}/chat", json={"content": "Count", "stream": True}) as response:
+            conversation_id = response.headers["conversation-id"]
+            assert next(response.iter_lines()).startswith("data: ")
+    # llama-server was told to stop, as the client left.
+    eventually(Path(f"{model}.cancelled").exists)
+    reply = eventually(saved(conversation_id)).messages[1]
+    assert reply.finish_reason == "stopped"
+    assert reply.content.startswith("word0 ")
+    assert len(reply.content.split()) < 200
+
+
+def test_a_server_that_dies_partway_leaves_what_came_as_interrupted(
+    served: str, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    model = library.add(reply=" ".join(f"word{number}" for number in range(200)), word_seconds=0.05, crashes=True)
+    running(service)
+    with httpx.Client(trust_env=False) as client:
+        with client.stream("POST", f"{served}/chat", json={"content": "Count", "stream": True}) as response:
+            conversation_id = response.headers["conversation-id"]
+            lines = response.iter_lines()
+            assert next(lines).startswith("data: ")
+            Path(f"{model}.crash").touch()
+            # The stream ends when llama-server does, without `[DONE]`.
+            assert "data: [DONE]" not in list(lines)
+    reply = eventually(saved(conversation_id)).messages[1]
+    assert reply.finish_reason == "interrupted"
+    assert reply.content.startswith("word0 ")
+    assert len(reply.content.split()) < 200
+
+
+def test_a_client_that_leaves_before_anything_comes_saves_nothing(
+    served: str, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    # The model thinks for 2 seconds before its first word.
+    library.add(think_seconds=2)
+    running(service)
+    with httpx.Client(trust_env=False, timeout=httpx.Timeout(5, read=0.3)) as client:
+        with client.stream("POST", f"{served}/chat", json={"content": "Hello", "stream": True}) as response:
+            conversation_id = response.headers["conversation-id"]
+            with pytest.raises(httpx.ReadTimeout):
+                next(response.iter_lines())
+    # Once the app has let go of the conversation, it has decided what to keep.
+    eventually(let_go(conversation_id))
+    assert conversation_store.summaries() == []
+
+
+STREAM = b"".join(
+    [
+        b'data: {"choices":[{"index":0,"finish_reason":null,"delta":{"role":"assistant","content":null}}]}\n\n',
+        b'data: {"choices":[{"index":0,"finish_reason":null,"delta":{"reasoning_content":"Hmm."}}]}\n\n',
+        b'data: {"choices":[{"index":0,"finish_reason":null,"delta":{"content":"Hello"}}]}\n\n',
+        # Text that's more than a byte a character, which a cut can split.
+        b'data: {"choices":[{"index":0,"finish_reason":null,"delta":{"content":" caf\xc3\xa9"}}]}\n\n',
+        (
+            b'data: {"choices":[{"index":0,"finish_reason":"stop","delta":{}}],'
+            b'"timings":{"cache_n":31,"prompt_n":1,"predicted_n":8}}\n\n'
+        ),
+        b"data: [DONE]\n\n",
+    ]
+)
+
+
+@pytest.mark.parametrize("stream", [STREAM, STREAM.replace(b"\n", b"\r\n")], ids=["lf", "crlf"])
+@pytest.mark.parametrize("size", [1, 7, len(STREAM) * 2])
+def test_a_streamed_reply_is_read_however_its_pieces_are_cut(stream: bytes, size: int) -> None:
+    recorder = ReplyRecorder()
+    for start in range(0, len(stream), size):
+        recorder.feed(stream[start : start + size])
+    # The whole prompt is what was in the cache and what was read: 31 + 1.
+    assert recorder.reply("stopped") == Reply("Hello café", "Hmm.", "stop", 32, 8)
+
+
+def test_usage_counts_over_timings() -> None:
+    recorder = ReplyRecorder()
+    recorder.feed(
+        b'data: {"choices":[{"finish_reason":"length","delta":{"content":"Hi"}}],'
+        b'"timings":{"cache_n":0,"prompt_n":5,"predicted_n":1}}\n\n'
+        b'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\n'
+    )
+    assert recorder.reply("stopped") == Reply("Hi", None, "length", 7, 2)
+
+
+def test_a_reply_cut_short_is_what_came() -> None:
+    recorder = ReplyRecorder()
+    # The last line never finished.
+    recorder.feed(b'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\ndata: {"choices":[{"delta":{"content":"lo"')
+    assert recorder.reply("interrupted") == Reply("Hel", finish_reason="interrupted")
+
+
+def test_a_prompt_isnt_counted_from_timings_without_the_cache() -> None:
+    recorder = ReplyRecorder()
+    recorder.feed(b'data: {"choices":[{"finish_reason":"stop","delta":{}}],"timings":{"prompt_n":5,"predicted_n":3}}\n')
+    # Without `cache_n`, `prompt_n` may be only the part that wasn't cached.
+    assert recorder.reply("stopped") == Reply("", None, "stop", None, 3)
+
+
+@pytest.mark.parametrize(
+    "stream",
+    [b"", b'data: {"choices":[{"delta":{"role":"assistant","content":null}}]}\n\n', b": a comment\n\nnot sse\n"],
+)
+def test_when_nothing_came_there_is_no_reply(stream: bytes) -> None:
+    recorder = ReplyRecorder()
+    recorder.feed(stream)
+    assert recorder.reply("stopped") is None

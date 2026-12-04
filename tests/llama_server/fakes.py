@@ -73,6 +73,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def event(self, chunk):
+        chunk["object"] = "chat.completion.chunk"
+        self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+        self.wfile.flush()
+
     def do_GET(self):
         loading = behaviour.get("hang") or time.monotonic() - started < behaviour.get("load_seconds", 0.1)
         if self.path == "/health":
@@ -115,27 +120,37 @@ class Handler(BaseHTTPRequestHandler):
             return self.wfile.write(b'{"choices": [')
         request = json.loads(body)
         words = behaviour.get("reply", "Hello from the fake").split()
+        thoughts = behaviour.get("reasoning", "").split()
+        finish_reason = behaviour.get("finish_reason", "stop")
+        # A token a word, for counts that are easy to check.
+        prompt = request.get("prompt") or " ".join(m["content"] for m in request.get("messages", []))
+        usage = {"prompt_tokens": len(prompt.split()), "completion_tokens": len(thoughts) + len(words)}
+        usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
         if not request.get("stream"):
             time.sleep(behaviour.get("word_seconds", 0) * len(words))
             message = {"role": "assistant", "content": " ".join(words)}
-            if "reasoning" in behaviour:
-                message["reasoning_content"] = behaviour["reasoning"]
-            # A token a word, for counts that are easy to check.
-            prompt = request.get("prompt") or " ".join(m["content"] for m in request.get("messages", []))
-            usage = {"prompt_tokens": len(prompt.split()), "completion_tokens": len(words)}
-            usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
-            choice = {"index": 0, "finish_reason": behaviour.get("finish_reason", "stop"), "message": message}
+            if thoughts:
+                message["reasoning_content"] = " ".join(thoughts)
+            choice = {"index": 0, "finish_reason": finish_reason, "message": message}
             return self.send(200, {"object": "chat.completion", "choices": [choice], "usage": usage})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
+        # As the real one streams: a word a chunk, the thinking first, then a
+        # chunk with the finish_reason and timings, and usage only if asked for.
+        deltas = [{"reasoning_content": word + " "} for word in thoughts] + [{"content": word + " "} for word in words]
+        # As if one token of the prompt was in its cache.
+        cached = min(1, usage["prompt_tokens"])
+        timings = {"cache_n": cached, "prompt_n": usage["prompt_tokens"] - cached, "predicted_n": len(deltas)}
         try:
-            for word in words:
-                chunk = {"object": "chat.completion.chunk", "choices": [{"delta": {"content": word + " "}}]}
-                self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
-                self.wfile.flush()
+            time.sleep(behaviour.get("think_seconds", 0))
+            for delta in deltas:
+                self.event({"choices": [{"index": 0, "finish_reason": None, "delta": delta}]})
                 time.sleep(behaviour.get("word_seconds", 0))
+            self.event({"choices": [{"index": 0, "finish_reason": finish_reason, "delta": {}}], "timings": timings})
+            if (request.get("stream_options") or {}).get("include_usage"):
+                self.event({"choices": [], "usage": usage, "timings": timings})
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except OSError:

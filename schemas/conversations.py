@@ -26,8 +26,9 @@ class ChatRequest(BaseModel):
 
     `model` defaults to the model that replied last in the conversation, and
     for a new one to the only model running. `system` sets a new conversation's
-    system prompt. Any other field, such as `temperature` or `max_tokens`, is
-    passed on to llama-server as it is."""
+    system prompt. With `stream`, the reply comes as server-sent events, as at
+    `/v1`. Any other field, such as `temperature` or `max_tokens`, is passed on
+    to llama-server as it is."""
 
     model_config = ConfigDict(
         extra="allow",
@@ -55,13 +56,6 @@ class ChatRequest(BaseModel):
         if not content.strip():
             raise ValueError("The message is empty.")
         return content
-
-    @field_validator("stream")
-    @classmethod
-    def _not_streamed_yet(cls, stream: bool) -> bool:
-        if stream:
-            raise ValueError("/chat doesn't stream yet. Leave `stream` out, or use /v1/chat/completions.")
-        return stream
 
     @model_validator(mode="after")
     def _system_starts_a_conversation(self) -> ChatRequest:
