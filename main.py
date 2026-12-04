@@ -11,6 +11,7 @@ from routes.model_download_router import router as model_download_router
 from routes.runtime_router import router as runtime_router
 from routes.server_router import router as server_router
 from routes.system_router import router as system_router
+from services.database import database
 from services.hardware import hardware_service
 from services.inference_proxy import inference_proxy
 from services.llama_servers import llama_server_service
@@ -18,11 +19,14 @@ from services.llama_servers import llama_server_service
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    # Now rather than on first use, so a database the app can't use stops it here.
+    await to_thread.run_sync(database.open)
     hardware_service.preload()
     yield
     await inference_proxy.aclose()
     # A model left running would hold on to GPU memory after the app has gone.
     await to_thread.run_sync(llama_server_service.stop_all)
+    database.close()
 
 
 app = FastAPI(

@@ -15,7 +15,8 @@ TEXT_GENERATION_TASK = "text-generation"
 
 
 def data_dir() -> Path:
-    """Where runtimes and models live: the app's own folder unless configured otherwise."""
+    """Where runtimes, models and the database live: the app's own folder unless
+    configured otherwise."""
     configured = os.getenv("LOCALAI_DATA_DIR")
     return Path(configured).expanduser().resolve() if configured else APP_DIR
 
@@ -39,6 +40,12 @@ def models_dir() -> Path:
 
 def text_models_dir() -> Path:
     return models_dir() / TEXT_GENERATION_TASK
+
+
+def database_path() -> Path:
+    """The app's SQLite database. It stays with the data rather than the models,
+    because SQLite can't lock a file reliably on a network drive."""
+    return data_dir() / "localai.db"
 
 
 def llama_server_logs_dir() -> Path:
