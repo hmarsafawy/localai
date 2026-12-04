@@ -57,5 +57,6 @@ def github_token() -> str | None:
 
 
 def api_key() -> str | None:
-    """What `/v1` requests must send as a bearer token. None leaves it open."""
+    """What requests to `/v1`, `/chat` and `/conversations` must send as a
+    bearer token. None leaves them open."""
     return os.getenv("LOCALAI_API_KEY") or None

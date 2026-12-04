@@ -132,6 +132,35 @@ def test_the_app_passes_on_exactly_what_llama_server_says(
     assert through_app["choices"][0]["message"] == direct["choices"][0]["message"]
 
 
+def test_chat_sends_the_conversation_so_far(client: httpx.Client, gguf_server: dict[str, Any]) -> None:
+    """Shown by llama-server's own count of the prompt, which doesn't depend
+    on what the model makes of it."""
+    settings = {"temperature": 0, "seed": 1, "max_tokens": 32}
+    body = {"model": gguf_server["model_name"], "content": "My favourite colour is green.", **settings}
+    first = client.post("/chat", headers=AUTH, json=body)
+    assert first.status_code == 200, first.text
+    conversation_id = first.json()["conversation_id"]
+    # Without `model`: it goes to the conversation's.
+    second = client.post(
+        "/chat",
+        headers=AUTH,
+        json={"conversation_id": conversation_id, "content": "What is my favourite colour?", **settings},
+    )
+    assert second.status_code == 200, second.text
+    before, after = first.json()["usage"], second.json()["usage"]
+    # The second prompt is the first, its reply, and the new question.
+    assert after["prompt_tokens"] > before["prompt_tokens"] + before["completion_tokens"]
+
+    saved = client.get(f"/conversations/{conversation_id}", headers=AUTH).json()
+    assert [message["role"] for message in saved["messages"]] == ["user", "assistant", "user", "assistant"]
+    reply = saved["messages"][3]
+    assert reply["content"] == second.json()["choices"][0]["message"]["content"]
+    assert reply["model"] == gguf_server["model_name"]
+    assert (reply["prompt_tokens"], reply["completion_tokens"]) == (after["prompt_tokens"], after["completion_tokens"])
+    assert reply["finish_reason"] in ("stop", "length")
+    assert client.delete(f"/conversations/{conversation_id}", headers=AUTH).status_code == 204
+
+
 def test_plain_completions_go_through_too(client: httpx.Client, gguf_server: dict[str, Any]) -> None:
     body = {"model": gguf_server["model_name"], "prompt": "The capital of France is", "max_tokens": 8, "temperature": 0}
     response = client.post("/v1/completions", headers=AUTH, json=body)
