@@ -24,13 +24,32 @@ class LocalModelOption(BaseModel):
     converted: bool = False
 
 
+class LocalComponent(BaseModel):
+    """A file an image model needs besides its own, such as its VAE or a text
+    encoder. Models that need the same file share one copy."""
+
+    # The `sd-server` flag it's given with: `vae`, `clip_l`, `t5xxl` or `llm`.
+    flag: str
+    repo_id: str
+    # Its path in that repo.
+    file: str
+    status: str = "incomplete"  # "complete" | "incomplete"
+    path: str
+    size_bytes: int = 0
+    bytes_on_disk: int = 0
+
+
 class LocalModel(BaseModel):
     repo_id: str
     task: str
     directory: str
+    # What its own folder holds. Shared components aren't counted.
     size_on_disk_bytes: int = 0
     quantizations: list[LocalModelOption] = Field(default_factory=list)
     vision_encoders: list[LocalModelOption] = Field(default_factory=list)
+    # An image model's: which stable-diffusion.cpp model it is (`FLUX.1`).
+    image_family: str | None = None
+    components: list[LocalComponent] = Field(default_factory=list)
 
 
 class ModelLibrary(BaseModel):
@@ -38,5 +57,6 @@ class ModelLibrary(BaseModel):
 
     models_dir: str
     free_bytes: int | None = None
+    # Every model's files, and the components image models share, once each.
     size_on_disk_bytes: int = 0
     models: list[LocalModel] = Field(default_factory=list)

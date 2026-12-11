@@ -12,6 +12,7 @@ APP_DIR = Path(__file__).resolve().parent.parent
 # Hugging Face's name for the task. Each task gets its own folder under
 # `models_dir()`, because each lays its files out differently.
 TEXT_GENERATION_TASK = "text-generation"
+TEXT_TO_IMAGE_TASK = "text-to-image"
 
 
 def data_dir() -> Path:
@@ -45,6 +46,11 @@ def models_dir() -> Path:
 
 def text_models_dir() -> Path:
     return models_dir() / TEXT_GENERATION_TASK
+
+
+def image_models_dir() -> Path:
+    """Image models, and in `_components` the VAEs and text encoders they share."""
+    return models_dir() / TEXT_TO_IMAGE_TASK
 
 
 def database_path() -> Path:

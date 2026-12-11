@@ -497,14 +497,24 @@ def test_a_gated_repo_is_reported_before_its_files_are_read(
     assert not service.jobs.all_jobs()
 
 
-def test_an_image_repo_is_refused_and_named(service: ModelDownloadService, hub: FakeHub, hf: FakeHf) -> None:
+def test_an_image_model_with_no_known_recipe_is_refused(service: ModelDownloadService, hub: FakeHub, hf: FakeHf) -> None:
     hub.files = {"qwen-image-2.1-UC-Q4_K_M.gguf": b"x", "vae.safetensors": b"y"}
     hf.roles = [
         HfRequirementRole(role="transformer", present=True, files=["qwen-image-2.1-UC-Q4_K_M.gguf"]),
         HfRequirementRole(role="vae", present=True, files=["vae.safetensors"]),
     ]
-    with pytest.raises(ModelDownloadRequestError, match=r"isn't a text model.*transformer, vae"):
+    with pytest.raises(ModelDownloadRequestError, match=r"is an image model, but which VAE.*FLUX.1"):
         service.start("abenzerps/Qwen-Image-2.1-Uncensored-Quantized")
+    assert not service.jobs.all_jobs()
+
+
+def test_a_repo_with_parts_but_no_model_is_refused_and_named(
+    service: ModelDownloadService, hub: FakeHub, hf: FakeHf
+) -> None:
+    hub.files = {"vae-Q8_0.gguf": b"y"}
+    hf.roles = [HfRequirementRole(role="vae", present=True, files=["vae-Q8_0.gguf"])]
+    with pytest.raises(ModelDownloadRequestError, match=r"isn't a text model.*vae"):
+        service.start("someone/just-a-vae")
 
 
 def test_an_unknown_quantization_lists_the_real_ones(service: ModelDownloadService) -> None:

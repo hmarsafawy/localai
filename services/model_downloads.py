@@ -28,10 +28,11 @@ from huggingface_hub import hf_hub_url
 from huggingface_hub.errors import NotASafetensorsRepoError, SafetensorsParsingError
 from huggingface_hub.utils import HfHubHTTPError, HFValidationError
 
-from models.downloads import LocalModel, LocalModelOption, ModelLibrary
+from models.downloads import LocalComponent, LocalModel, LocalModelOption, ModelLibrary
 from models.hf_model import HfModelRequirements, HfRequirementRole, HfRoleOption
 from models.jobs import JobInfo
 from services.huggingface import HuggingFaceService
+from services.image_recipes import Component, ImageRecipe, diffusion_role, recipe_for, supported_models
 from services.jobs import ACTIVE_STATUSES, JobContext, JobStore, download_file
 from services.llama_converter import (
     ConverterCommand,
@@ -70,7 +71,8 @@ from services.model_options import (
     vision_encoder_options,
 )
 from services.model_shape import shape_from_config
-from services.settings import TEXT_GENERATION_TASK, text_models_dir
+from services.sd_runtime import sd_runtime_service
+from services.settings import TEXT_GENERATION_TASK, TEXT_TO_IMAGE_TASK, image_models_dir, text_models_dir
 from services.tensor_signatures import is_vision_key
 
 logger = logging.getLogger(__name__)
@@ -79,6 +81,18 @@ MANIFEST_NAME = "localai-model.json"
 PARTIAL_SUFFIX = ".partial"
 LANGUAGE_MODEL = "language_model"
 VISION_ENCODER = "vision_encoder"
+DIFFUSION_MODEL = "diffusion_model"
+# Where image models keep the VAEs and text encoders they share, one folder per
+# repo they come from. Repo folder names start with a letter or digit, so no
+# model's folder can be called this.
+COMPONENTS_DIR = "_components"
+COMPONENT_TASK = "component"
+# Left free on the GPU beside an image model's weights when `auto` picks one:
+# the activations of a step at 1024x1024 and decoding the image with the VAE.
+IMAGE_HEADROOM_BYTES = 2 * 1024**3
+# Not picked by `auto`: next to Q8_0 they cost twice the memory for a
+# difference in the images that's hard to see.
+HIGH_PRECISION = ("F32", "F16", "BF16")
 AUTO = "auto"
 NONE = "none"
 
@@ -158,6 +172,29 @@ class LocalSelection:
     repo_id: str
     model: LocalModelOption
     vision: LocalModelOption | None
+
+
+@dataclass(frozen=True)
+class _ComponentFile:
+    component: Component
+    revision: str | None
+    file: _RepoFile
+
+
+@dataclass(frozen=True)
+class _ImagePlan:
+    """An image model to download, with the components it needs."""
+
+    repo_id: str
+    revision: str | None
+    recipe: ImageRecipe
+    model: _Choice
+    components: tuple[_ComponentFile, ...]
+    notes: tuple[str, ...] = ()
+
+    @property
+    def size_bytes(self) -> int:
+        return self.model.size_bytes + sum(item.file.size for item in self.components)
 
 
 @dataclass(frozen=True)
@@ -382,9 +419,13 @@ class ModelDownloadService:
         jobs: JobStore | None = None,
         root: Path | None = None,
         converter: LlamaConverterService | None = None,
+        image_root: Path | None = None,
+        image_budget: Callable[[], MemoryBudget | None] | None = None,
     ) -> None:
         self.hf = hf or HuggingFaceService()
         self._budget = budget or llama_runtime_service.memory_budget
+        # Image models run on stable-diffusion.cpp, which may use another backend.
+        self._image_budget = image_budget or sd_runtime_service.memory_budget
         self.converter = converter or llama_converter_service
         token = self.hf.token
         # httpx drops this header when a download redirects to another host, so
@@ -396,6 +437,8 @@ class ModelDownloadService:
         # and two jobs could otherwise write one vision encoder file at once.
         self.jobs = jobs or JobStore(max_concurrent=1)
         self.root = root or text_models_dir()
+        # Next to the text models, whichever folder those are in.
+        self.image_root = image_root or (root.parent / TEXT_TO_IMAGE_TASK if root else image_models_dir())
         self._lock = threading.Lock()
         self._busy_checks: list[BusyCheck] = []
 
@@ -416,12 +459,15 @@ class ModelDownloadService:
         A repo without GGUF files is converted from its safetensors. `auto`
         picks the quantization for `context_size` tokens of context."""
         conversion: _ConversionPlan | None = None
+        image: _ImagePlan | None = None
         try:
             info = self.hf.api.model_info(repo_id, files_metadata=True)
             if _gguf_files(info):
-                resolved_id, revision, model, vision = self._resolve(
-                    info, repo_id, quantization, vision_encoder, context_size
-                )
+                resolved = self._resolve(info, repo_id, quantization, vision_encoder, context_size)
+                if isinstance(resolved, _ImagePlan):
+                    image = resolved
+                else:
+                    resolved_id, revision, model, vision = resolved
             else:
                 conversion = self._plan_conversion(info, repo_id, quantization, vision_encoder, context_size)
         except HfHubHTTPError:
@@ -432,6 +478,8 @@ class ModelDownloadService:
             raise HubUnavailableError(f"Could not reach Hugging Face: {error}") from error
         if conversion is not None:
             return self._start_conversion(conversion)
+        if image is not None:
+            return self._start_image(image)
 
         choices = [model, vision] if vision else [model]
         self._check_space(self._folder(resolved_id), choices)
@@ -465,7 +513,7 @@ class ModelDownloadService:
 
     def _resolve(
         self, info: Any, repo_id: str, quantization: str, vision_encoder: str, context_size: int | None
-    ) -> tuple[str, str | None, _Choice, _Choice | None]:
+    ) -> tuple[str, str | None, _Choice, _Choice | None] | _ImagePlan:
         resolved_id = getattr(info, "id", None) or repo_id
         revision = getattr(info, "sha", None)
         files = _gguf_files(info)
@@ -474,6 +522,9 @@ class ModelDownloadService:
         self._check_access(resolved_id, revision, next(iter(files)))
 
         requirements = self.hf.get_model_requirements(resolved_id)
+        image = self._plan_image(info, resolved_id, revision, requirements, quantization)
+        if image is not None:
+            return image
         annotate_fit(requirements, self._budget(), context_size, with_vision=vision_encoder.casefold() != NONE)
 
         model_options = language_model_options(requirements)
@@ -562,12 +613,16 @@ class ModelDownloadService:
             entry = manifest["files"].get(path)
             if not self._up_to_date(folder, file, entry):
                 needed += max(file.size - self._usable_partial_bytes(folder, file, entry), 0)
+        self._require_space(needed, self.root)
+
+    @staticmethod
+    def _require_space(needed: int, where: Path) -> None:
         if not needed:
             return
-        free = _free_bytes(self.root)
+        free = _free_bytes(where)
         if free is not None and free < needed + SPACE_MARGIN_BYTES:
             raise NotEnoughSpaceError(
-                f"Not enough free space on the drive holding {self.root}: this needs about "
+                f"Not enough free space on the drive holding {where}: this needs about "
                 f"{needed / 1e9:.1f} GB and {free / 1e9:.1f} GB is free. "
                 "Free some up, or set LOCALAI_MODELS_DIR to a bigger drive."
             )
@@ -589,6 +644,238 @@ class ModelDownloadService:
         if entry and not cls._same_version(file, entry):
             return 0
         return _size_of(_partial_path(folder / file.path))
+
+    # Image models
+
+    def _plan_image(
+        self, info: Any, repo_id: str, revision: str | None, requirements: HfModelRequirements, quantization: str
+    ) -> _ImagePlan | None:
+        """None unless the repo is a GGUF diffusion model. One the app has no
+        recipe for is refused: without its VAE and text encoders it can't run."""
+        role = diffusion_role(requirements)
+        if role is None:
+            return None
+        recipe = recipe_for(requirements)
+        if recipe is None:
+            raise ModelDownloadRequestError(
+                f"{repo_id} is an image model, but which VAE and text encoders it needs isn't known yet. "
+                f"Image models that can be downloaded: {supported_models()}."
+            )
+        options = [option for option in role.options if option.format == "gguf"]
+        option, note = self._pick_image_option(options, quantization)
+        model = self._choice(DIFFUSION_MODEL, option, _gguf_files(info))
+        return _ImagePlan(
+            repo_id=repo_id,
+            revision=revision,
+            recipe=recipe,
+            model=model,
+            components=self._component_files(recipe),
+            notes=(note,) if note else (),
+        )
+
+    def _pick_image_option(self, options: list[HfRoleOption], wanted: str) -> tuple[HfRoleOption, str | None]:
+        """The one asked for, or for `auto` the biggest below 16 bits that fits
+        the GPU's free memory with IMAGE_HEADROOM_BYTES to spare, or half the
+        RAM without a GPU. Only the diffusion model is counted: it's what runs
+        at every step, while stable-diffusion.cpp moves the text encoders and
+        the VAE out of the way when they're done. With nothing that fits, the
+        smallest, which then runs partly from RAM."""
+        if wanted.casefold() != AUTO:
+            try:
+                return match_option(options, wanted), None
+            except OptionChoiceError as error:
+                raise ModelDownloadRequestError(f"Quantization {error}") from error
+        lower = [option for option in options if (option.quantization or "").upper() not in HIGH_PRECISION]
+        by_size = sorted(lower or options, key=lambda option: option.size_bytes or 0)
+        budget = self._image_budget()
+        limit = None
+        if budget is not None:
+            if budget.has_gpu and budget.vram_free_bytes:
+                limit = budget.vram_free_bytes - IMAGE_HEADROOM_BYTES
+            elif budget.ram_available_bytes:
+                limit = budget.ram_available_bytes // 2
+        if limit is None:
+            return by_size[-1], "This machine's free memory couldn't be read, so the biggest quantization was chosen."
+        fitting = [option for option in by_size if (option.size_bytes or 0) <= limit]
+        if fitting:
+            return fitting[-1], None
+        smallest = by_size[0]
+        return smallest, (
+            f"Even the smallest quantization, {smallest.id} at {(smallest.size_bytes or 0) / 1e9:.1f} GB, is more than "
+            f"the {max(limit, 0) / 1e9:.1f} GB free for it, so part of it will run from RAM, which is slower."
+        )
+
+    def _component_files(self, recipe: ImageRecipe) -> tuple[_ComponentFile, ...]:
+        found: list[_ComponentFile] = []
+        listings: dict[str, Any] = {}
+        for component in recipe.components:
+            if not _is_safe_repo_path(component.path):
+                raise ModelDownloadRequestError(f"Refusing to download a file with an unsafe path: {component.path!r}")
+            if component.repo_id not in listings:
+                listings[component.repo_id] = self.hf.api.model_info(component.repo_id, files_metadata=True)
+            info = listings[component.repo_id]
+            sibling = next(
+                (item for item in getattr(info, "siblings", None) or [] if item.rfilename == component.path), None
+            )
+            if sibling is None:
+                raise ModelDownloadRequestError(
+                    f"{component.repo_id} no longer has {component.path}, which {recipe.name} models need."
+                )
+            lfs = getattr(sibling, "lfs", None)
+            file = _RepoFile(component.path, getattr(sibling, "size", None) or 0, getattr(lfs, "sha256", None))
+            found.append(_ComponentFile(component, getattr(info, "sha", None), file))
+        return tuple(found)
+
+    def _image_folder(self, repo_id: str) -> Path:
+        return self.image_root / repo_folder_name(repo_id)
+
+    def _component_folder(self, repo_id: str) -> Path:
+        return self.image_root / COMPONENTS_DIR / repo_folder_name(repo_id)
+
+    def _image_targets(self, plan: _ImagePlan) -> list[tuple[str, str | None, Path, _RepoFile]]:
+        """(repo, revision, folder, file) for each file the model needs."""
+        folder = self._image_folder(plan.repo_id)
+        targets = [(plan.repo_id, plan.revision, folder, file) for file in plan.model.files]
+        targets.extend(
+            (item.component.repo_id, item.revision, self._component_folder(item.component.repo_id), item.file)
+            for item in plan.components
+        )
+        return targets
+
+    def _check_image_space(self, plan: _ImagePlan) -> None:
+        needed = 0
+        for _, _, folder, file in self._image_targets(plan):
+            entry = (_read_manifest(folder) or {"files": {}})["files"].get(file.path)
+            if not self._up_to_date(folder, file, entry):
+                needed += max(file.size - self._usable_partial_bytes(folder, file, entry), 0)
+        self._require_space(needed, self.image_root)
+
+    @staticmethod
+    def _component_records(plan: _ImagePlan) -> list[dict[str, str]]:
+        return [
+            {"flag": item.component.flag, "repo_id": item.component.repo_id, "path": item.component.path}
+            for item in plan.components
+        ]
+
+    def _start_image(self, plan: _ImagePlan) -> JobInfo:
+        self._check_image_space(plan)
+
+        def work(context: JobContext) -> dict[str, Any]:
+            for note in plan.notes:
+                context.note(note)
+            return self._download_image(context, plan)
+
+        return self.jobs.submit(
+            "model_download",
+            f"{plan.repo_id}:{plan.model.option.id}",
+            work,
+            details={
+                "repo_id": plan.repo_id,
+                "task": TEXT_TO_IMAGE_TASK,
+                "revision": plan.revision,
+                "quantization": plan.model.option.id,
+                "vision_encoder": None,
+                "image_family": plan.recipe.name,
+                "components": self._component_records(plan),
+                "size_bytes": plan.size_bytes,
+            },
+        )
+
+    def _download_image(self, context: JobContext, plan: _ImagePlan) -> dict[str, Any]:
+        # It may have sat in the queue while another download used the space up.
+        self._check_image_space(plan)
+        folder = self._image_folder(plan.repo_id)
+        self._record_files(
+            folder,
+            plan.repo_id,
+            TEXT_TO_IMAGE_TASK,
+            plan.revision,
+            [plan.model],
+            extra={"image_family": plan.recipe.name, "components": self._component_records(plan)},
+        )
+        for item in plan.components:
+            self._record_files(
+                self._component_folder(item.component.repo_id),
+                item.component.repo_id,
+                COMPONENT_TASK,
+                item.revision,
+                [],
+                files=[item.file],
+            )
+
+        targets = self._image_targets(plan)
+        pending = [
+            not _is_complete(folder_, file.path, (_read_manifest(folder_) or {"files": {}})["files"].get(file.path))
+            for _, _, folder_, file in targets
+        ]
+        total = sum(file.size for _, _, _, file in targets)
+        context.update(stage="downloading")
+        context.begin_transfer(
+            total,
+            sum(
+                _size_of(_partial_path(folder_ / file.path)) if waiting else file.size
+                for (_, _, folder_, file), waiting in zip(targets, pending)
+            ),
+        )
+        base_bytes = 0
+        for (repo_id, revision, folder_, file), waiting in zip(targets, pending):
+            if waiting:
+                self._fetch(context, repo_id, revision, folder_, file, base_bytes)
+            base_bytes += file.size
+
+        context.update(stage=None, current_file=None)
+        context.progress(total)
+        return {
+            "repo_id": plan.repo_id,
+            "task": TEXT_TO_IMAGE_TASK,
+            "directory": str(folder),
+            "image_family": plan.recipe.name,
+            "quantization": plan.model.option.id,
+            "model_path": str(folder / plan.model.files[0].path),
+            "components": [
+                {**record, "file": str(self._component_folder(record["repo_id"]) / record["path"])}
+                for record in self._component_records(plan)
+            ],
+            "already_downloaded": not any(pending),
+        }
+
+    def _prune_components(self) -> None:
+        """Deletes the shared files no image model needs any more, nor any
+        download that's waiting or running. Called with the lock held."""
+        needed: set[tuple[str, str]] = set()
+        if self.image_root.is_dir():
+            for folder in self.image_root.iterdir():
+                manifest = _read_manifest(folder) if folder.is_dir() else None
+                for record in (manifest or {}).get("components") or []:
+                    needed.add((record["repo_id"], record["path"]))
+        for job in self.jobs.all_jobs():
+            if job.status in ACTIVE_STATUSES:
+                for record in job.details.get("components") or []:
+                    needed.add((record["repo_id"], record["path"]))
+
+        components = self.image_root / COMPONENTS_DIR
+        if not components.is_dir():
+            return
+        for folder in components.iterdir():
+            manifest = _read_manifest(folder) if folder.is_dir() else None
+            if manifest is None:
+                continue
+            repo_id = manifest.get("repo_id")
+            for path in list(manifest["files"]):
+                if (repo_id, path) in needed:
+                    continue
+                target = folder / path
+                target.unlink(missing_ok=True)
+                _partial_path(target).unlink(missing_ok=True)
+                manifest["files"].pop(path)
+                parent = target.parent
+                while parent != folder and parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
+                    parent = parent.parent
+            if manifest["files"]:
+                _write_manifest(folder, manifest)
+            else:
+                shutil.rmtree(folder)
 
     # Starting a conversion
 
@@ -909,29 +1196,38 @@ class ModelDownloadService:
     def _record_choices(self, repo_id: str, revision: str | None, choices: list[_Choice]) -> None:
         """Written before any data arrives, so an unfinished download shows up in
         the library and can be deleted from there."""
-        folder = self._folder(repo_id)
+        self._record_files(self._folder(repo_id), repo_id, TEXT_GENERATION_TASK, revision, choices)
+
+    def _record_files(
+        self,
+        folder: Path,
+        repo_id: str,
+        task: str,
+        revision: str | None,
+        choices: list[_Choice],
+        files: list[_RepoFile] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Records options and the files they need, plus `files` that belong to
+        no option (an image model's shared components), and `extra` fields."""
         with self._lock:
-            manifest = _read_manifest(folder) or {
-                "repo_id": repo_id,
-                "task": TEXT_GENERATION_TASK,
-                "options": [],
-                "files": {},
-            }
+            manifest = _read_manifest(folder) or {"repo_id": repo_id, "task": task, "options": [], "files": {}}
             for choice in choices:
                 self._record_option(manifest, choice)
-                for file in choice.files:
-                    entry = manifest["files"].get(file.path)
-                    if entry and not self._same_version(file, entry):
-                        # The repo changed. Any partial is of the old version, but a
-                        # finished file stays usable until its replacement is verified.
-                        _partial_path(folder / file.path).unlink(missing_ok=True)
-                        entry = None
-                    manifest["files"][file.path] = {
-                        "size": file.size,
-                        "sha256": file.sha256,
-                        "revision": entry["revision"] if entry and entry.get("verified") else revision,
-                        "verified": bool(entry and entry.get("verified")),
-                    }
+            manifest.update(extra or {})
+            for file in [*(file for choice in choices for file in choice.files), *(files or [])]:
+                entry = manifest["files"].get(file.path)
+                if entry and not self._same_version(file, entry):
+                    # The repo changed. Any partial is of the old version, but a
+                    # finished file stays usable until its replacement is verified.
+                    _partial_path(folder / file.path).unlink(missing_ok=True)
+                    entry = None
+                manifest["files"][file.path] = {
+                    "size": file.size,
+                    "sha256": file.sha256,
+                    "revision": entry["revision"] if entry and entry.get("verified") else revision,
+                    "verified": bool(entry and entry.get("verified")),
+                }
             _write_manifest(folder, manifest)
 
     @staticmethod
@@ -1199,16 +1495,51 @@ class ModelDownloadService:
 
     def library(self) -> ModelLibrary:
         models: list[LocalModel] = []
-        if self.root.is_dir():
-            for folder in sorted(self.root.iterdir(), key=lambda path: path.name.casefold()):
-                manifest = _read_manifest(folder) if folder.is_dir() else None
-                if manifest is not None:
-                    models.append(self._local_model(folder, manifest))
+        for folder in sorted(self._model_folders(), key=lambda path: path.name.casefold()):
+            manifest = _read_manifest(folder)
+            if manifest is not None:
+                models.append(self._local_model(folder, manifest))
         return ModelLibrary(
             models_dir=str(self.root),
             free_bytes=_free_bytes(self.root),
-            size_on_disk_bytes=sum(model.size_on_disk_bytes for model in models),
+            size_on_disk_bytes=sum(model.size_on_disk_bytes for model in models) + self._components_on_disk(),
             models=models,
+        )
+
+    def _model_folders(self) -> list[Path]:
+        """Every model's folder, text and image."""
+        return [
+            folder
+            for root in (self.root, self.image_root)
+            if root.is_dir()
+            for folder in root.iterdir()
+            if folder.is_dir() and folder.name != COMPONENTS_DIR
+        ]
+
+    def _components_on_disk(self) -> int:
+        components = self.image_root / COMPONENTS_DIR
+        if not components.is_dir():
+            return 0
+        total = 0
+        for folder in components.iterdir():
+            manifest = _read_manifest(folder) if folder.is_dir() else None
+            for path in (manifest or {}).get("files") or {}:
+                total += _size_of(folder / path) + _size_of(_partial_path(folder / path))
+        return total
+
+    def _local_component(self, record: dict[str, Any]) -> LocalComponent:
+        folder = self._component_folder(record["repo_id"])
+        entry = ((_read_manifest(folder) or {}).get("files") or {}).get(record["path"])
+        complete = _is_complete(folder, record["path"], entry)
+        size = (entry or {}).get("size") or 0
+        return LocalComponent(
+            flag=record["flag"],
+            repo_id=record["repo_id"],
+            file=record["path"],
+            status="complete" if complete else "incomplete",
+            path=str(folder / record["path"]),
+            size_bytes=size,
+            bytes_on_disk=size if complete else _size_of(_partial_path(folder / record["path"])),
         )
 
     def _local_model(self, folder: Path, manifest: dict[str, Any]) -> LocalModel:
@@ -1224,8 +1555,10 @@ class ModelDownloadService:
             task=manifest.get("task") or TEXT_GENERATION_TASK,
             directory=str(folder),
             size_on_disk_bytes=size_on_disk,
-            quantizations=[option for role, option in options if role == LANGUAGE_MODEL],
+            quantizations=[option for role, option in options if role in (LANGUAGE_MODEL, DIFFUSION_MODEL)],
             vision_encoders=[option for role, option in options if role == VISION_ENCODER],
+            image_family=manifest.get("image_family"),
+            components=[self._local_component(record) for record in manifest.get("components") or []],
         )
 
     @staticmethod
@@ -1264,6 +1597,8 @@ class ModelDownloadService:
         model = self._find_local(repo_id)
         if model is None:
             raise LocalModelNotFoundError(f"{repo_id} isn't in the library. Download it with POST /downloads first.")
+        if model.task != TEXT_GENERATION_TASK:
+            raise LocalModelChoiceError(f"{model.repo_id} is an image model, which llama.cpp can't run.")
         downloading = self._downloading_options(model.repo_id)
         chosen = self._pick_local_model(model, quantization)
         self._check_runnable(model.repo_id, chosen, downloading)
@@ -1276,11 +1611,7 @@ class ModelDownloadService:
         """The repo's folder, matched however it's capitalised, as it is on
         Hugging Face. Windows ignores case anyway; Linux doesn't."""
         wanted = repo_folder_name(repo_id).casefold()
-        if not self.root.is_dir():
-            return None
-        return next(
-            (folder for folder in self.root.iterdir() if folder.is_dir() and folder.name.casefold() == wanted), None
-        )
+        return next((folder for folder in self._model_folders() if folder.name.casefold() == wanted), None)
 
     def _find_local(self, repo_id: str) -> LocalModel | None:
         folder = self._existing_folder(repo_id)
@@ -1378,6 +1709,8 @@ class ModelDownloadService:
                     shutil.rmtree(folder)
                 else:
                     self._delete_options(folder, manifest, doomed)
+                if folder.parent == self.image_root:
+                    self._prune_components()
             except PermissionError as error:
                 raise LocalModelBusyError(f"Something has {repo_id}'s files open: {error}") from error
 
@@ -1391,7 +1724,8 @@ class ModelDownloadService:
             raise LocalModelNotFoundError(f"{repo_id} has no readable record of its options")
 
         doomed: list[dict[str, Any]] = []
-        for role, wanted in ((LANGUAGE_MODEL, quantization), (VISION_ENCODER, vision_encoder)):
+        model_role = DIFFUSION_MODEL if manifest.get("task") == TEXT_TO_IMAGE_TASK else LANGUAGE_MODEL
+        for role, wanted in ((model_role, quantization), (VISION_ENCODER, vision_encoder)):
             if wanted is None:
                 continue
             records = [record for record in manifest["options"] if record.get("role") == role]

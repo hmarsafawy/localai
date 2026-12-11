@@ -51,8 +51,6 @@ from services.github_runtimes import (
     safe_extract,
     same_gpu_name,
 )
-from services.hardware import budget_from_hardware
-from services.model_options import MemoryBudget
 from services.settings import llama_runtimes_dir
 
 # Shared with the other engines, and still imported from here.
@@ -329,21 +327,6 @@ class LlamaRuntimeService(GitHubRuntimeService):
         if code != 0:
             return None
         return parse_list_devices(output), parse_device_free_memory(output)
-
-    def memory_budget(self) -> MemoryBudget | None:
-        """What a model can use right now, on the backend it would run on: the
-        active build's, or else the one installing would pick. None if the
-        hardware can't be read: a failure here must not fail whoever is only
-        after a hint."""
-        try:
-            hardware = self.hardware.get_hardware()
-            active = self._read_active()
-            build = parse_build_name(active) if active else None
-            backend = build.backend if build else backend_preferences(hardware)[0].backend
-            return budget_from_hardware(hardware, backend)
-        except Exception:
-            logger.exception("Could not read the hardware for a memory estimate")
-            return None
 
 
 llama_runtime_service = LlamaRuntimeService()

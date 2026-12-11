@@ -43,7 +43,14 @@ async def start_download(request: ModelDownloadRequest) -> JobInfo:
     Q3_K_M, Q3_K_S or Q2_K. A vision model's vision encoder is converted from
     the same download, as F16 unless `vision_encoder` is BF16, Q8_0 or `none`.
     Left to `auto`, one the converter can't convert is left out with a note,
-    and the model is converted as a text model."""
+    and the model is converted as a text model.
+
+    An image model's GGUF repo (FLUX.1, FLUX.2 klein, Z-Image, Qwen-Image) is
+    downloaded for stable-diffusion.cpp, with the VAE and text encoders it
+    needs from the repos stable-diffusion.cpp's docs name. Those are shared
+    between models, so each is only downloaded once. `auto` picks the biggest
+    quantization below 16 bits that fits the GPU's free memory, leaving 2 GiB
+    for generating; `vision_encoder` and `context_size` don't apply."""
     try:
         return await to_thread.run_sync(
             service.start, request.repo_id, request.quantization, request.vision_encoder, request.context_size
