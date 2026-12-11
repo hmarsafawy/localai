@@ -15,7 +15,9 @@ router = APIRouter()
 @router.get("", response_model=ModelLibraryResponse)
 async def get_library() -> ModelLibrary:
     """The models on this machine, with the path of each file to run. Anything
-    unfinished is listed as `incomplete`, with how much of it is on disk."""
+    unfinished is listed as `incomplete`, with how much of it is on disk. An
+    image model also lists its `components`, the VAE and text encoders it
+    shares with other image models."""
     return await to_thread.run_sync(service.library)
 
 
