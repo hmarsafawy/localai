@@ -21,6 +21,20 @@ class RuntimeInstallRequest(BaseModel):
     activate: bool = True
 
 
+# `latest` or a release's tag: stable-diffusion.cpp releases every commit to
+# master, as `master-<number>-<commit>`, and has no stable releases.
+SD_VERSION_PATTERN = r"^(latest|master-\d+-[0-9a-f]{7,40})$"
+
+
+class SdRuntimeInstallRequest(BaseModel):
+    """All optional, so an empty request installs the newest release in the best
+    build for this machine, switched to when it's ready."""
+
+    version: str = Field(default="latest", pattern=SD_VERSION_PATTERN)
+    backend: str = Field(default="auto", pattern=BACKEND_PATTERN, max_length=60)
+    activate: bool = True
+
+
 class RuntimeActivateRequest(BaseModel):
     id: str = Field(min_length=1, max_length=200)
 

@@ -11,6 +11,7 @@ from routes.inference_router import OpenAIError, openai_error_handler, router as
 from routes.library_router import router as library_router
 from routes.model_download_router import router as model_download_router
 from routes.runtime_router import router as runtime_router
+from routes.sd_runtime_router import router as sd_runtime_router
 from routes.server_router import router as server_router
 from routes.system_router import router as system_router
 from services.database import database
@@ -53,6 +54,7 @@ app.include_router(model_download_router, prefix="/downloads", tags=["Model down
 app.include_router(library_router, prefix="/library", tags=["Library"])
 app.include_router(system_router, prefix="/system", tags=["System"])
 app.include_router(runtime_router, prefix="/runtimes/llama.cpp", tags=["Runtimes"])
+app.include_router(sd_runtime_router, prefix="/runtimes/stable-diffusion.cpp", tags=["Runtimes"])
 app.include_router(server_router, prefix="/servers", tags=["Servers"])
 app.include_router(inference_router, prefix="/v1", tags=["Inference"])
 app.include_router(chat_router, prefix="/chat", tags=["Conversations"])
