@@ -17,7 +17,8 @@ from typing import Any
 import pytest
 
 from models.hardware import GpuApis, GpuInfo, HardwareInfo
-from services.llama_runtime import STABLE_TAG_ASSET, LlamaRuntimeService, _digest_of, parse_build_name
+from services.github_runtimes import digest_of as _digest_of
+from services.llama_runtime import STABLE_TAG_ASSET, LlamaRuntimeService, parse_build_name
 
 from ..test_llama_runtime import FakeGitHub, FakeHardware, asset, hardware, nvidia
 
@@ -116,7 +117,7 @@ def test_every_cuda_build_comes_with_its_cuda_libraries(service: LlamaRuntimeSer
     for os_name, arch in (("windows", "x64"), ("linux", "x64")):
         cuda = [parsed for parsed in release.builds_for(os_name, arch) if parsed.backend == "cuda"]
         assert cuda, f"no CUDA build for {os_name} {arch}"
-        alone = [parsed.id for parsed in cuda if release.companion_for(parsed) is None]
+        alone = [parsed.id for parsed in cuda if service.companion_for(release, parsed) is None]
         assert not alone, f"no cudart download next to {alone}"
 
 

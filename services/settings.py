@@ -25,6 +25,11 @@ def llama_runtimes_dir() -> Path:
     return data_dir() / "runtimes" / "llama.cpp"
 
 
+def sd_runtimes_dir() -> Path:
+    """stable-diffusion.cpp's builds, which run image models."""
+    return data_dir() / "runtimes" / "stable-diffusion.cpp"
+
+
 def llama_converter_dir() -> Path:
     """llama.cpp's safetensors-to-GGUF converter for each build, and the Python
     environments it runs in. Next to the builds, not among them."""

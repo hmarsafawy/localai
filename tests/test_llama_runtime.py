@@ -21,11 +21,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 import routes.runtime_router as runtime_router
+import services.github_runtimes as base_module
 import services.llama_runtime as runtime_module
 from main import app
 from models.hardware import CpuInfo, GpuApis, GpuInfo, HardwareInfo, MemoryInfo, OsInfo
 from models.jobs import JobInfo
 from models.runtime import RuntimeDevice
+from services.github_runtimes import Verification as _Verification, single_root as _single_root
 from services.jobs import DOWNLOAD_CHUNK_BYTES, JobContext, JobStore
 from services.llama_runtime import (
     GITHUB_API,
@@ -37,8 +39,6 @@ from services.llama_runtime import (
     RuntimeConflictError,
     RuntimeNotFoundError,
     UnsafeArchiveError,
-    _single_root,
-    _Verification,
     backend_preferences,
     match_gpu_device,
     missing_library_hint,
@@ -406,7 +406,8 @@ def asset(name: str, content: bytes = b"", state: str = "uploaded", digest: bool
 class FakeGitHub:
     """Stands in for GitHub and its download CDN, with `Range` support."""
 
-    def __init__(self) -> None:
+    def __init__(self, api: str = GITHUB_API) -> None:
+        self.api = api
         self.releases: dict[str, dict] = {}
         self.listing: list[dict] = []
         self.latest: dict | None = None
@@ -439,7 +440,7 @@ class FakeGitHub:
             overridden = self.api_override(request)
             if overridden is not None:
                 return overridden
-        path = url.removeprefix(GITHUB_API)
+        path = url.removeprefix(self.api)
         if path == "/releases/latest":
             return httpx.Response(200, json=self.latest) if self.latest else httpx.Response(404)
         if path.startswith("/releases?"):
@@ -628,7 +629,7 @@ def test_stale_cache_is_used_when_github_goes_away(
 ) -> None:
     github.add_release("b1", {"llama-b1-bin-win-vulkan-x64.zip": b"x"})
     service.available("b1")
-    monkeypatch.setattr(runtime_module, "RELEASE_CACHE_SECONDS", 0)
+    monkeypatch.setattr(base_module, "RELEASE_CACHE_SECONDS", 0)
     github.api_override = lambda request: httpx.Response(500)
     assert service.available("b1").tag == "b1"
 
@@ -865,7 +866,7 @@ def test_not_enough_disk_space_fails_before_downloading(
     class Usage:
         free = 1
 
-    monkeypatch.setattr(runtime_module.shutil, "disk_usage", lambda path: Usage)
+    monkeypatch.setattr(base_module.shutil, "disk_usage", lambda path: Usage)
     job = wait_for(service, service.start_install("b1", "vulkan"))
     assert job.status == "failed"
     assert "Not enough free space" in job.error
