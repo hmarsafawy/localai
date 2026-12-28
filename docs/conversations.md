@@ -5,7 +5,7 @@ client sends only the new message. `/v1` stays OpenAI's API as it is, where the
 client sends the whole history every time and nothing is kept.
 
 `routes/chat_router.py` serves `/chat`, `routes/conversation_router.py` serves
-`/conversations`, and `services/conversations.py` keeps them in the database
+`/conversations`, `routes/saved_image_router.py` serves `/images`, and `services/conversations.py` keeps them in the database
 (see [database.md](database.md)).
 
 ## Chatting
@@ -253,12 +253,77 @@ A message of 2,455 tokens on its own got llama-server's 400 ("request (2455
 tokens) exceeds the available context size (2048 tokens)"). Nothing was
 saved.
 
+## Images
+
+`POST /chat/images` makes images in a conversation, for a button or a command
+in a chat app. Like `/chat`, it starts a conversation without
+`conversation_id`, and goes on with one with it:
+
+```http
+POST /chat/images
+{"conversation_id": "3f2a9c…", "prompt": "A red fox in the snow", "size": "1024x1024"}
+```
+
+```json
+{
+  "conversation_id": "3f2a9c…",
+  "message": {
+    "id": 12,
+    "role": "assistant",
+    "content": "[Generated an image: \"A red fox in the snow\"]",
+    "images": [{"id": "b81c…", "width": 1024, "height": 1024, "seed": 7, "url": "/images/b81c…"}],
+    "model": "leejet/Z-Image-Turbo-GGUF:Q4_K",
+    "…": "…"
+  }
+}
+```
+
+It takes `system` for a new conversation, and `prompt`, `model`, `n`, `size`,
+`negative_prompt`, `steps`, `cfg_scale` and `seed` as `/v1/images/generations`
+does. The images are made the same way, so a chat model that's in the way on
+the GPU is paused, and the next message loads it again. `/v1` keeps nothing.
+
+**What's saved** is a turn: the prompt as the user's message, and a reply with
+the `images`. The reply's `model` is the image model. The conversation's
+`model` stays the chat model it had, so the next message still goes there. It's
+`null` in a conversation with only images, and the next message then goes to
+the only chat model running, or to the one it names.
+
+**What the chat model is told.** Most chat models can't see pictures, so the
+history it's sent has the note in `content` instead. It can write a caption
+from the prompt, but doesn't know how the picture came out. The note cuts the
+prompt to 80 characters, as a title is, since the message before it has it in
+full. A chat app shows the `images` rather than the note.
+
+Tried on llama.cpp b12977 with LFM3-1.7B (Q8_0) and Qwen3.5-9B (UD-IQ2_XXS),
+at temperature 0, asking 4 different things after an image. Both wrote a fitting
+caption, and neither copied the note into a later reply. Asked "What did you
+just make for me?", Qwen3.5 said an image, while LFM3 said it had only written
+a description.
+
+**Getting a picture.** `GET /images/{id}` gives the PNG for as long as the
+conversation is there. With `LOCALAI_API_KEY` set it needs the key, which a
+plain `<img src>` can't send: a web page has to fetch the picture with the
+header and show what it gets.
+
+**When it fails,** nothing is saved. The errors are those of
+`/v1/images/generations`, and:
+
+| Status, `code` | When |
+|---|---|
+| 404 `conversation_not_found` | There's no conversation with that id. Nothing is made. |
+| 409 `conversation_busy` | A reply or images are still being made for the conversation. It takes one message at a time, images too. |
+| 500 `image_not_saved` | The images were made but couldn't be written, as when the disk is full. |
+
+A client that leaves stops the images, unlike a chat reply that isn't streamed:
+they hold the GPU for much longer.
+
 ## What's kept
 
 Each conversation has:
 - **an id:** 32 hex digits (a random UUID);
 - **a title:** its first message, with runs of whitespace made one space, cut to at most 80 characters;
-- **the model that replied last;**
+- **the chat model that replied last;**
 - **when it began and when it was last replied to.**
 
 How a title is cut, when the message is longer than 80 characters:
@@ -268,6 +333,7 @@ How a title is cut, when the message is longer than 80 characters:
 Each message has:
 - **its role:** `system`, `user` or `assistant`;
 - **its text,** and a thinking model's **`reasoning`**;
+- **its `images`,** each with its size, seed and `url`. The files are in `images` in the data folder (see [database.md](database.md));
 - **when it was sent:** a user's message when the app got it, a reply when it was saved;
 - and on replies, as llama-server reported them:
   - **`model`:** the model that wrote it;
@@ -284,7 +350,7 @@ question without its reply. Times are UTC, in ISO 8601 with microseconds.
 |---|---|
 | `GET /conversations?limit=50&offset=0` | Newest first, by when each was last replied to, without the messages. `limit` is 1–500, 50 by default. `message_count` includes the system prompt. |
 | `GET /conversations/{id}` | The conversation with every message, in order. |
-| `DELETE /conversations/{id}` | Deletes it with its messages, and gives the space back to the disk. 204, or 409 while a reply to it is being written. |
+| `DELETE /conversations/{id}` | Deletes it with its messages and images, and gives the space back to the disk. 204, or 409 while a reply to it is being written. |
 
-`/chat` and `/conversations` need `LOCALAI_API_KEY` when it's set, as `/v1`
+`/chat`, `/conversations` and `/images` need `LOCALAI_API_KEY` when it's set, as `/v1`
 does, since they hold what was said.

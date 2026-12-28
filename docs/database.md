@@ -9,7 +9,7 @@ schema.
 
 What stays out of it:
 - **Model and runtime records.** These stay as JSON files next to the files they describe, so they move or vanish together with them.
-- **Large files, such as attachments.** These belong on disk, with only a record of them in the database. SQLite's own guidance is that data larger than about 100 KB is faster read from a file of its own. Large files would also bloat the database and every backup of it.
+- **Large files: pictures made in conversations now, and attachments later.** These belong on disk, with only a record of them in the database. A picture is `images/<id>.png` in the data folder, and a 1024×1024 one is about 2 MB. Its file is written before its record, and deleted after it, so a record always had its file. If the app is killed in between, a file can be left that nothing refers to. SQLite's own guidance is that data larger than about 100 KB is faster read from a file of its own. Large files would also bloat the database and every backup of it.
 
 ## Why SQLite
 
@@ -19,7 +19,7 @@ What stays out of it:
   - The GPU, not the database, sets the pace.
   - A reply takes seconds to generate, while saving it takes a fraction of a millisecond (measured below).
   - A faster database wouldn't make anything feel faster.
-- **Backing up is copying the folder.** That's true once the app has stopped; while it runs, use SQLite's online backup.
+- **Backing up is copying the folder,** pictures included. That's true once the app has stopped; while it runs, use SQLite's online backup.
 
 Postgres becomes the better choice when one of these holds:
 - several copies of the app, on different machines, share one set of accounts and history;

@@ -232,3 +232,6 @@ __marimo__/
 
 # The app's database, with its -wal and -shm files while it's open
 /localai.db*
+
+# Pictures made in conversations
+/images/

@@ -41,4 +41,19 @@ CREATE TABLE messages (
 CREATE INDEX messages_by_conversation ON messages (conversation_id, id);
 """
 
-MIGRATIONS: tuple[str, ...] = (CONVERSATIONS,)
+# 2: the pictures made in conversations. Each belongs to the reply it's in, and
+# its file is named after its id (services/saved_images.py). `position` is its
+# place among the pictures of that reply, from 0.
+IMAGES = """
+CREATE TABLE images (
+    id TEXT PRIMARY KEY,
+    message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    seed INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX images_by_message ON images (message_id, position);
+"""
+
+MIGRATIONS: tuple[str, ...] = (CONVERSATIONS, IMAGES)

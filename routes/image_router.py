@@ -14,7 +14,7 @@ from anyio import to_thread
 from fastapi import APIRouter, Depends, Request
 
 from routes.inference_router import OpenAIError, require_api_key
-from schemas.images import ImageData, ImageGenerationRequest, ImageGenerationResponse
+from schemas.images import ImageData, ImageGenerationRequest, ImageGenerationResponse, ImageSettings
 from services.github_runtimes import RuntimeConflictError, RuntimeNotFoundError
 from services.image_generation import (
     GeneratedImage,
@@ -41,6 +41,16 @@ async def generate_images(body: ImageGenerationRequest, request: Request) -> Ima
     Requests take turns. If the GPU hasn't enough free memory, running chat
     models are paused once they've finished replying; the next message to one
     loads it again. Closing the connection stops the images being made."""
+    images = await make_images(body, request)
+    return ImageGenerationResponse(
+        created=int(time.time()),
+        data=[ImageData(b64_json=base64.b64encode(image.png).decode(), seed=image.seed) for image in images],
+        size=body.size,
+    )
+
+
+async def make_images(body: ImageSettings, request: Request) -> list[GeneratedImage]:
+    """Makes them, stopping if the client leaves. Raises OpenAIError if it can't."""
     width, height = body.dimensions()
     wanted = ImageRequest(
         prompt=body.prompt,
@@ -54,7 +64,7 @@ async def generate_images(body: ImageGenerationRequest, request: Request) -> Ima
         seed=body.seed,
     )
     try:
-        images = await _generate(wanted, request)
+        return await _generate(wanted, request)
     except (LocalModelNotFoundError, RuntimeNotFoundError) as error:
         raise OpenAIError(404, str(error), code="model_not_found") from error
     except LocalModelChoiceError as error:
@@ -67,11 +77,6 @@ async def generate_images(body: ImageGenerationRequest, request: Request) -> Ima
         ) from error
     except ImageGenerationError as error:
         raise OpenAIError(500, str(error), "server_error", "image_generation_failed") from error
-    return ImageGenerationResponse(
-        created=int(time.time()),
-        data=[ImageData(b64_json=base64.b64encode(image.png).decode(), seed=image.seed) for image in images],
-        size=body.size,
-    )
 
 
 async def _generate(wanted: ImageRequest, request: Request) -> list[GeneratedImage]:

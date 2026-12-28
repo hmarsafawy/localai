@@ -1,4 +1,5 @@
-"""`POST /chat`: chat with a running model in a conversation the app keeps.
+"""`POST /chat`: chat with a running model in a conversation the app keeps, and
+`POST /chat/images`: make images in one.
 
 The client sends only the new message. The app adds the conversation's history,
 sends it on to llama-server as an OpenAI chat request, saves the exchange and
@@ -16,8 +17,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping
-from contextlib import ExitStack
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -25,13 +26,14 @@ from typing import Any
 import anyio
 import httpx
 from anyio import to_thread
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
 from models.servers import ModelServer
+from routes.image_router import make_images
 from routes.inference_router import OpenAIError, find_server, open_upstream, require_api_key
-from schemas.conversations import ChatRequest
+from schemas.conversations import ChatImageRequest, ChatImageResponse, ChatRequest
 from services.conversations import (
     ConversationBusyError,
     ConversationNotFoundError,
@@ -49,6 +51,16 @@ logger = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(require_api_key)])
 
 
+@contextmanager
+def _conversation_errors() -> Iterator[None]:
+    try:
+        yield
+    except ConversationNotFoundError as error:
+        raise OpenAIError(404, str(error), code="conversation_not_found") from error
+    except ConversationBusyError as error:
+        raise OpenAIError(409, str(error), code="conversation_busy") from error
+
+
 @router.post("", response_class=JSONResponse)
 async def chat(request: ChatRequest) -> Response:
     """Replies to `content`, in a new conversation or, with `conversation_id`,
@@ -64,21 +76,57 @@ async def chat(request: ChatRequest) -> Response:
     was paused to make an image, it's loaded again first, so the reply takes
     longer to start."""
     conversation_id = request.conversation_id or new_conversation_id()
-    try:
-        with ExitStack() as held:
-            # A new one too: a streamed reply's headers give its id away before
-            # it's saved.
-            held.enter_context(store.hold(conversation_id))
-            turn = await _send(request, conversation_id)
-            if request.stream and turn.upstream.is_success:
-                # From here the stream holds the conversation, until it has
-                # saved the reply.
-                return _StreamedReply(turn, held.pop_all()).response()
-            return await _whole_reply(turn)
-    except ConversationNotFoundError as error:
-        raise OpenAIError(404, str(error), code="conversation_not_found") from error
-    except ConversationBusyError as error:
-        raise OpenAIError(409, str(error), code="conversation_busy") from error
+    with _conversation_errors(), ExitStack() as held:
+        # A new one too: a streamed reply's headers give its id away before
+        # it's saved.
+        held.enter_context(store.hold(conversation_id))
+        turn = await _send(request, conversation_id)
+        if request.stream and turn.upstream.is_success:
+            # From here the stream holds the conversation, until it has
+            # saved the reply.
+            return _StreamedReply(turn, held.pop_all()).response()
+        return await _whole_reply(turn)
+
+
+@router.post("/images")
+async def chat_images(body: ChatImageRequest, request: Request) -> ChatImageResponse:
+    """Makes `n` images of a `prompt`, in a new conversation or, with
+    `conversation_id`, in that one. They're made as at `/v1/images/generations`,
+    and kept: each has a `url` that gives it for as long as the conversation is
+    there. No chat model has to be running.
+
+    The next messages to the conversation tell the chat model that the images
+    were made and from what prompt, but don't show it them.
+
+    The conversation takes no other message until they're done. Closing the
+    connection stops them, and nothing is saved then."""
+    conversation_id = body.conversation_id or new_conversation_id()
+    asked_at = now()
+    with _conversation_errors(), store.hold(conversation_id):
+        if body.conversation_id is not None:
+            # So a wrong id fails now, not once the images are made.
+            await to_thread.run_sync(store.history, conversation_id)
+        images = await make_images(body, request)
+        width, height = body.dimensions()
+        save = partial(
+            store.save_images,
+            conversation_id,
+            new=body.conversation_id is None,
+            system=body.system,
+            prompt=body.prompt,
+            asked_at=asked_at,
+            width=width,
+            height=height,
+            images=images,
+        )
+        try:
+            message = await to_thread.run_sync(save)
+        except OSError as error:
+            logger.exception("Couldn't save the images of conversation %s", conversation_id)
+            raise OpenAIError(
+                500, f"The images were made but couldn't be saved: {error}", "server_error", "image_not_saved"
+            ) from error
+    return ChatImageResponse(conversation_id=conversation_id, message=message)
 
 
 @dataclass

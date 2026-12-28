@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 
 class ConversationSummary(BaseModel):
@@ -11,7 +11,8 @@ class ConversationSummary(BaseModel):
     id: str
     # The first message, cut to 80 characters.
     title: str
-    # The model that replied last, which the next message goes to unless it names another.
+    # The chat model that replied last, which the next message goes to unless it
+    # names another. None if there have only been images.
     model: str | None = None
     # Counting the system prompt, if there is one.
     message_count: int
@@ -20,10 +21,27 @@ class ConversationSummary(BaseModel):
     updated_at: datetime
 
 
+class MessageImage(BaseModel):
+    """A picture in a reply."""
+
+    id: str
+    width: int
+    height: int
+    # What to send to make it again, with the same prompt, model and size.
+    seed: int
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def url(self) -> str:
+        return f"/images/{self.id}"
+
+
 class Message(BaseModel):
     id: int
     role: str  # "system" | "user" | "assistant"
+    # For a reply with images, it's the note that tells the chat model about them.
     content: str
+    images: list[MessageImage] = Field(default_factory=list)
     # What a thinking model thought before replying. It's kept, but not sent
     # back to the model with the history.
     reasoning: str | None = None

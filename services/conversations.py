@@ -8,6 +8,9 @@
 - One reply at a time per conversation. A second message sent while the first is
   being answered would be answered from the same history, and the two exchanges
   would then be stored one after the other as if the second had seen the first.
+- Images are a turn too: the prompt as the user's message, and a reply holding
+  the pictures. Most chat models can't see pictures, so the reply's text is a
+  note saying what was made, which is what the model is sent with the history.
 """
 
 from __future__ import annotations
@@ -16,20 +19,26 @@ import json
 import sqlite3
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from models.conversations import Conversation, ConversationSummary, Message
+from models.conversations import Conversation, ConversationSummary, Message, MessageImage
 from services.database import Database, database
+from services.image_generation import GeneratedImage
+from services.saved_images import SavedImages, saved_images
 
 # A title is the first message, cut to this many characters.
 TITLE_LENGTH = 80
 
 
 class ConversationNotFoundError(Exception):
+    pass
+
+
+class ImageNotFoundError(Exception):
     pass
 
 
@@ -155,7 +164,7 @@ class ReplyRecorder:
 
 @dataclass(frozen=True)
 class History:
-    # The model that replied last, if any did.
+    # The chat model that replied last, if any did.
     model: str | None
     # As the model is sent them: `role` and `content`, in order. Reasoning is
     # left out, as thinking models' chat templates (Qwen3's, DeepSeek-R1's)
@@ -189,9 +198,17 @@ def title_from(text: str) -> str:
     return cut.rstrip() + "…"
 
 
+def image_note(prompt: str, count: int) -> str:
+    """The text of a reply with images. The prompt is cut as a title is: the
+    model has it in full, in the message before."""
+    made = "an image" if count == 1 else f"{count} images"
+    return f'[Generated {made}: "{title_from(prompt)}"]'
+
+
 class ConversationStore:
-    def __init__(self, db: Database = database) -> None:
+    def __init__(self, db: Database = database, images: SavedImages = saved_images) -> None:
         self._db = db
+        self._images = images
         self._busy: set[str] = set()
         self._lock = threading.Lock()
 
@@ -236,21 +253,7 @@ class ConversationStore:
         it's `new`."""
         replied_at = now()
         with self._db.transaction() as connection:
-            if new:
-                connection.execute(
-                    "INSERT INTO conversations (id, title, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (conversation_id, title_from(message), model, asked_at, replied_at),
-                )
-                if system is not None:
-                    _insert(connection, conversation_id, "system", system, asked_at)
-            else:
-                updated = connection.execute(
-                    "UPDATE conversations SET model = ?, updated_at = ? WHERE id = ?",
-                    (model, replied_at, conversation_id),
-                )
-                if updated.rowcount == 0:
-                    raise _not_found(conversation_id)
-            _insert(connection, conversation_id, "user", message, asked_at)
+            _insert_question(connection, conversation_id, new, model, system, message, asked_at, replied_at)
             _insert(
                 connection,
                 conversation_id,
@@ -263,6 +266,63 @@ class ConversationStore:
                 prompt_tokens=reply.prompt_tokens,
                 completion_tokens=reply.completion_tokens,
             )
+
+    def save_images(
+        self,
+        conversation_id: str,
+        *,
+        new: bool,
+        system: str | None,
+        prompt: str,
+        asked_at: str,
+        width: int,
+        height: int,
+        images: Sequence[GeneratedImage],
+    ) -> Message:
+        """Saves the prompt and the reply with its pictures, starting the
+        conversation if it's `new`, and returns the reply. The conversation's
+        model stays the chat model it had. Raises OSError if the files can't
+        be written."""
+        replied_at = now()
+        content = image_note(prompt, len(images))
+        model = images[0].model
+        saved = [MessageImage(id=uuid.uuid4().hex, width=width, height=height, seed=image.seed) for image in images]
+        # The files first, so that no record is ever without its file.
+        self._images.write({record.id: image.png for record, image in zip(saved, images)})
+        try:
+            with self._db.transaction() as connection:
+                _insert_question(connection, conversation_id, new, None, system, prompt, asked_at, replied_at)
+                message_id = _insert(connection, conversation_id, "assistant", content, replied_at, model=model)
+                connection.executemany(
+                    "INSERT INTO images (id, message_id, position, width, height, seed) VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        (image.id, message_id, position, image.width, image.height, image.seed)
+                        for position, image in enumerate(saved)
+                    ],
+                )
+        except BaseException:
+            self._images.delete(image.id for image in saved)
+            raise
+        return Message(
+            id=message_id,
+            role="assistant",
+            content=content,
+            images=saved,
+            model=model,
+            created_at=datetime.fromisoformat(replied_at),
+        )
+
+    def image(self, image_id: str) -> bytes:
+        """The picture's PNG. Only an id that's in the database is looked for
+        on the disk, so nothing else there can be asked for."""
+        with self._db.transaction() as connection:
+            found = connection.execute("SELECT 1 FROM images WHERE id = ?", (image_id,)).fetchone()
+        if found is None:
+            raise ImageNotFoundError(f"No image {image_id}.")
+        try:
+            return self._images.read(image_id)
+        except FileNotFoundError as error:
+            raise ImageNotFoundError(f"Image {image_id}'s file is gone from the data folder.") from error
 
     def summaries(self, limit: int = 50, offset: int = 0) -> list[ConversationSummary]:
         """Newest first: the one replied to last at the top. The count comes
@@ -295,18 +355,67 @@ class ConversationStore:
                 """,
                 (conversation_id,),
             )
-            messages = [Message.model_validate(row) for row in _rows(cursor)]
+            rows = _rows(cursor)
+            images: dict[int, list[dict[str, Any]]] = {}
+            for image in _images_of(connection, conversation_id):
+                images.setdefault(image["message_id"], []).append(image)
+        messages = [Message.model_validate({**row, "images": images.get(row["id"], [])}) for row in rows]
         return Conversation.model_validate({**found[0], "message_count": len(messages), "messages": messages})
 
     def delete(self, conversation_id: str) -> None:
-        """Deletes the conversation with its messages, and gives their space
-        back to the disk. Not while a reply to it is being written."""
+        """Deletes the conversation with its messages and pictures, and gives
+        their space back to the disk. Not while a reply to it is being written."""
         with self.hold(conversation_id):
             with self._db.transaction() as connection:
+                images = [image["id"] for image in _images_of(connection, conversation_id)]
                 deleted = connection.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
                 if deleted.rowcount == 0:
                     raise _not_found(conversation_id)
+            self._images.delete(images)
             self._db.reclaim_space()
+
+
+def _insert_question(
+    connection: sqlite3.Connection,
+    conversation_id: str,
+    new: bool,
+    chat_model: str | None,
+    system: str | None,
+    message: str,
+    asked_at: str,
+    replied_at: str,
+) -> None:
+    """The first half of a turn: the conversation if it's `new`, or else its
+    time and model brought up to date, then the user's message. Without a
+    `chat_model` it keeps the one it had."""
+    if new:
+        connection.execute(
+            "INSERT INTO conversations (id, title, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (conversation_id, title_from(message), chat_model, asked_at, replied_at),
+        )
+        if system is not None:
+            _insert(connection, conversation_id, "system", system, asked_at)
+    else:
+        updated = connection.execute(
+            "UPDATE conversations SET model = coalesce(?, model), updated_at = ? WHERE id = ?",
+            (chat_model, replied_at, conversation_id),
+        )
+        if updated.rowcount == 0:
+            raise _not_found(conversation_id)
+    _insert(connection, conversation_id, "user", message, asked_at)
+
+
+def _images_of(connection: sqlite3.Connection, conversation_id: str) -> list[dict[str, Any]]:
+    """Every picture in the conversation, in order."""
+    cursor = connection.execute(
+        """
+        SELECT images.id, message_id, width, height, seed
+        FROM messages JOIN images ON images.message_id = messages.id
+        WHERE conversation_id = ? ORDER BY message_id, position
+        """,
+        (conversation_id,),
+    )
+    return _rows(cursor)
 
 
 def _insert(
@@ -321,8 +430,9 @@ def _insert(
     finish_reason: str | None = None,
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
-) -> None:
-    connection.execute(
+) -> int:
+    """Returns the message's id."""
+    cursor = connection.execute(
         """
         INSERT INTO messages (conversation_id, role, model, finish_reason, prompt_tokens, completion_tokens,
             created_at, reasoning, content)
@@ -330,6 +440,8 @@ def _insert(
         """,
         (conversation_id, role, model, finish_reason, prompt_tokens, completion_tokens, created_at, reasoning, content),
     )
+    assert cursor.lastrowid is not None
+    return cursor.lastrowid
 
 
 def _of_type[T](value: Any, kind: type[T]) -> T | None:

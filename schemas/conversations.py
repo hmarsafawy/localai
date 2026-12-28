@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from models.conversations import Conversation, ConversationSummary
+from models.conversations import Conversation, ConversationSummary, Message
+from schemas.images import ImageSettings
 
 # Fields of OpenAI's chat request that /chat can't take, and why.
 REFUSED_FIELDS = {
@@ -20,7 +21,20 @@ REFUSED_FIELDS = {
 }
 
 
-class ChatRequest(BaseModel):
+class ConversationTurn(BaseModel):
+    """What's said about the conversation when a message is sent to it."""
+
+    conversation_id: str | None = Field(default=None, max_length=64)
+    system: str | None = None
+
+    @model_validator(mode="after")
+    def _system_starts_a_conversation(self) -> Self:
+        if self.system is not None and self.conversation_id is not None:
+            raise ValueError("`system` can only start a conversation. One that's going on keeps the one it began with.")
+        return self
+
+
+class ChatRequest(ConversationTurn):
     """One message in a conversation. Without `conversation_id` it starts a new
     one; with it, it goes on from that conversation's history.
 
@@ -35,10 +49,8 @@ class ChatRequest(BaseModel):
         json_schema_extra={"examples": [{"content": "My name is Sam.", "system": "You are a helpful assistant."}]},
     )
 
-    conversation_id: str | None = Field(default=None, max_length=64)
     model: str | None = Field(default=None, max_length=300)
     content: str
-    system: str | None = None
     stream: bool = False
 
     @model_validator(mode="before")
@@ -57,16 +69,34 @@ class ChatRequest(BaseModel):
             raise ValueError("The message is empty.")
         return content
 
-    @model_validator(mode="after")
-    def _system_starts_a_conversation(self) -> ChatRequest:
-        if self.system is not None and self.conversation_id is not None:
-            raise ValueError("`system` can only start a conversation. One that's going on keeps the one it began with.")
-        return self
-
     @property
     def passed_on(self) -> dict[str, Any]:
         """The fields for llama-server, such as `temperature`."""
         return dict(self.model_extra or {})
+
+
+class ChatImageRequest(ConversationTurn, ImageSettings):
+    """Images for a conversation. Without `conversation_id` it starts a new
+    one, whose system prompt `system` sets, for the messages after it. `model`
+    is a downloaded image model's repo, with `:quantization` when several of it
+    are downloaded; by default the only one there is."""
+
+    model_config = ConfigDict(
+        json_schema_extra={"examples": [{"prompt": "A red fox in the snow", "size": "1024x1024"}]}
+    )
+
+    @field_validator("prompt")
+    @classmethod
+    def _not_blank(cls, prompt: str) -> str:
+        if not prompt.strip():
+            raise ValueError("The prompt is empty.")
+        return prompt
+
+
+class ChatImageResponse(BaseModel):
+    conversation_id: str
+    # The reply, as `/conversations` gives it, with its `images`.
+    message: Message
 
 
 class ConversationSummaryResponse(ConversationSummary):
