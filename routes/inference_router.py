@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from typing import Annotated, Any
 
 import httpx
+from anyio import to_thread
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -20,7 +21,12 @@ from starlette.background import BackgroundTask
 from models.servers import ModelServer
 from services import settings
 from services.inference_proxy import UpstreamUnavailableError, inference_proxy as proxy
-from services.llama_servers import ModelLoadingError, ModelNotRunningError, llama_server_service as servers
+from services.llama_servers import (
+    ModelLoadingError,
+    ModelNotRunningError,
+    ModelPausedError,
+    llama_server_service as servers,
+)
 
 # How long a client should wait before asking again for a model that's loading.
 RETRY_AFTER_SECONDS = 5
@@ -85,8 +91,9 @@ def _body_docs(example: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/models")
 async def list_models() -> dict[str, Any]:
-    """The models that are running and ready. Each `id` is what to send as `model`."""
-    ready = [server for server in servers.all_servers() if server.status == "ready"]
+    """The models that can answer a chat. Each `id` is what to send as `model`.
+    One paused to make an image is among them: a request starts it again."""
+    ready = [server for server in servers.all_servers() if server.status in ("ready", "paused")]
     return {
         "object": "list",
         "data": [
@@ -140,7 +147,7 @@ async def _forward(request: Request, path: str) -> StreamingResponse:
     if model is not None and not isinstance(model, str):
         raise OpenAIError(400, "`model` must be a string.")
 
-    upstream = await open_upstream(find_server(model), path, body, request.headers)
+    upstream = await open_upstream(await find_server(model), path, body, request.headers)
     # Its own errors, such as a prompt longer than the context, are in OpenAI's
     # format already, so they go back as they are too.
     headers = {"cache-control": upstream.headers["cache-control"]} if "cache-control" in upstream.headers else None
@@ -153,11 +160,15 @@ async def _forward(request: Request, path: str) -> StreamingResponse:
     )
 
 
-def find_server(model: str | None) -> ModelServer:
+async def find_server(model: str | None) -> ModelServer:
     """The running server a request is for, by `model` (see `find_running`), or
-    the reason there isn't one as an OpenAIError."""
+    the reason there isn't one as an OpenAIError. A model paused to make an
+    image is started again first, which takes as long as loading it does."""
     try:
-        return servers.find_running(model)
+        try:
+            return servers.find_running(model)
+        except ModelPausedError as paused:
+            return await to_thread.run_sync(servers.resume, paused.server.id)
     except ModelNotRunningError as error:
         raise OpenAIError(404, str(error), code="model_not_found") from error
     except ModelLoadingError as error:

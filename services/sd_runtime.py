@@ -31,6 +31,7 @@ from models.runtime import RuntimeDevice
 from services.github_runtimes import (
     RECENT_RELEASES,
     GitHubRuntimeService,
+    LaunchableRuntime,
     ParsedBuild,
     ResolvedRelease,
     RuntimeNotFoundError,
@@ -44,6 +45,8 @@ from services.settings import sd_runtimes_dir
 
 GITHUB_API = "https://api.github.com/repos/leejet/stable-diffusion.cpp"
 SERVER_NAME = "sd-server"
+# Makes images and exits. It's in every release next to sd-server.
+CLI_NAME = "sd-cli"
 
 _TAG = re.compile(r"^master-(?P<build>\d+)-(?P<commit>[0-9a-f]{7,40})$")
 _ASSET = re.compile(r"^sd-master-(?P<commit>[0-9a-f]{7,40})-bin-(?P<rest>.+)\.zip$")
@@ -124,6 +127,10 @@ def server_binary_name() -> str:
     return executable_name(SERVER_NAME)
 
 
+def cli_binary_name() -> str:
+    return executable_name(CLI_NAME)
+
+
 def _run_server_command(runtime_dir: Path, backend: str, flag: str) -> tuple[int | None, str]:
     return run_runtime_command(runtime_dir, server_binary_name(), backend, flag)
 
@@ -167,6 +174,10 @@ class SdRuntimeService(GitHubRuntimeService):
     install_route = "/runtimes/stable-diffusion.cpp/install"
     default_version = "latest"
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._cli_help: dict[str, str] = {}
+
     def default_root(self) -> Path:
         return sd_runtimes_dir()
 
@@ -190,6 +201,26 @@ class SdRuntimeService(GitHubRuntimeService):
 
     def verify(self, directory: Path, backend: str, gpus: list[GpuInfo]) -> Verification:
         return verify_runtime(directory, backend, gpus)
+
+    def current_device(self, runtime: LaunchableRuntime, gpus: list[GpuInfo]) -> RuntimeDevice | None:
+        """The GPU a build runs on, looked up again because numbering changes
+        when a GPU is added or disabled. None if it sees none."""
+        code, output = _run_server_command(runtime.directory, runtime.backend, "--list-devices")
+        if code != 0:
+            return None
+        devices = [device for device in parse_list_devices(output) if not device.id.upper().startswith("CPU")]
+        chosen = match_gpu_device(devices, gpus)
+        return next((device for device in devices if device.id == chosen), None)
+
+    def cli_has_option(self, runtime: LaunchableRuntime, option: str) -> bool:
+        """Whether this build's `sd-cli` knows an option. Options come and go
+        between builds, and one it doesn't know stops it."""
+        if runtime.id not in self._cli_help:
+            code, output = run_runtime_command(runtime.directory, cli_binary_name(), runtime.backend, "--help")
+            if code != 0:
+                return False
+            self._cli_help[runtime.id] = output
+        return re.search(rf"(?<!\S){re.escape(option)}(?!\S)", self._cli_help[runtime.id]) is not None
 
     def resolve_version(self, version: str, hardware: HardwareInfo, wanted_backend: str) -> ResolvedRelease:
         """`latest`, or a release's tag (`master-1221-9e2415c`). `latest` is the

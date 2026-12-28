@@ -15,10 +15,12 @@ import pytest
 import services.model_downloads as downloads_module
 from models.hf_model import HfModelRequirements, HfRequirementRole
 from models.jobs import JobInfo
-from services.image_recipes import RECIPES, recipe_for
+from services.image_recipes import RECIPES, recipe_for, sampling_defaults
 from services.model_downloads import (
     COMPONENTS_DIR,
+    LocalModelBusyError,
     LocalModelChoiceError,
+    LocalModelNotFoundError,
     ModelDownloadRequestError,
     ModelDownloadService,
 )
@@ -231,6 +233,32 @@ def test_one_quantization_of_an_image_model_can_be_deleted(service: ModelDownloa
     assert all(component.status == "complete" for component in model.components)
 
 
+# Choosing one to run
+
+
+def test_the_only_image_model_is_the_one_to_run(service: ModelDownloadService) -> None:
+    with pytest.raises(LocalModelNotFoundError, match="No image model"):
+        service.local_image_selection()
+    wait_for(service, service.start(SCHNELL, quantization="Q4_0"))
+    selection = service.local_image_selection()
+    assert (selection.repo_id, selection.family, selection.model.id) == (SCHNELL, "FLUX.1", "Q4_0")
+    assert selection.base_model == "black-forest-labs/FLUX.1-schnell"
+    assert {component.flag for component in selection.components} == {"vae", "clip_l", "t5xxl"}
+    assert all(Path(component.path).is_file() for component in selection.components)
+
+    wait_for(service, service.start(DEV))
+    with pytest.raises(LocalModelChoiceError, match="Several image models"):
+        service.local_image_selection()
+    assert service.local_image_selection(DEV.upper()).repo_id == DEV
+
+
+def test_an_image_model_missing_a_component_isnt_run(service: ModelDownloadService) -> None:
+    wait_for(service, service.start(SCHNELL, quantization="Q4_0"))
+    (service.image_root / COMPONENTS_DIR / "Comfy-Org--z_image_turbo" / VAE).unlink()
+    with pytest.raises(LocalModelBusyError, match="missing split_files/vae/ae.safetensors"):
+        service.local_image_selection(SCHNELL)
+
+
 # Recipes
 
 
@@ -261,3 +289,28 @@ def test_every_recipe_has_a_vae_and_a_text_encoder() -> None:
     for recipe in RECIPES:
         flags = {component.flag for component in recipe.components}
         assert "vae" in flags and flags & {"llm", "clip_l", "t5xxl"}, recipe.name
+
+
+@pytest.mark.parametrize(
+    ("family", "names", "steps", "cfg_scale"),
+    [
+        ("FLUX.1", ["city96/FLUX.1-dev-gguf"], 20, 1.0),
+        ("FLUX.1", ["leejet/FLUX.1-schnell-gguf"], 4, 1.0),
+        # Told by its base model or its file when its own name doesn't say.
+        ("FLUX.1", ["someone/fast", "black-forest-labs/FLUX.1-schnell"], 4, 1.0),
+        ("FLUX.2 klein 4B", ["leejet/FLUX.2-klein-4B-GGUF", None], 4, 1.0),
+        ("FLUX.2 klein 9B", ["leejet/FLUX.2-klein-base-9B-GGUF"], 20, 4.0),
+        ("Z-Image", ["someone/z", None, "z_image_turbo-Q4_K.gguf"], 8, 1.0),
+        ("Z-Image", ["someone/Z-Image-GGUF"], 20, 5.0),
+        ("Qwen-Image", ["QuantStack/Qwen-Image-GGUF"], 20, 2.5),
+    ],
+)
+def test_each_version_of_a_model_has_its_own_settings(
+    family: str, names: list[str | None], steps: int, cfg_scale: float
+) -> None:
+    defaults = sampling_defaults(family, names)
+    assert defaults is not None and (defaults.steps, defaults.cfg_scale) == (steps, cfg_scale)
+
+
+def test_an_unknown_family_has_no_settings() -> None:
+    assert sampling_defaults("SDXL", ["someone/sdxl"]) is None

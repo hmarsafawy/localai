@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from routes.chat_router import router as chat_router
 from routes.conversation_router import router as conversation_router
 from routes.huggingface_router import router as huggingface_router
+from routes.image_router import router as image_router
 from routes.inference_router import OpenAIError, openai_error_handler, router as inference_router
 from routes.library_router import router as library_router
 from routes.model_download_router import router as model_download_router
@@ -16,6 +17,7 @@ from routes.server_router import router as server_router
 from routes.system_router import router as system_router
 from services.database import database
 from services.hardware import hardware_service
+from services.image_generation import image_generation_service
 from services.inference_proxy import inference_proxy
 from services.llama_servers import llama_server_service
 
@@ -27,8 +29,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     hardware_service.preload()
     yield
     await inference_proxy.aclose()
+    # First, so that no chat model it paused is started again.
+    image_generation_service.shutdown()
     # A model left running would hold on to GPU memory after the app has gone.
     await to_thread.run_sync(llama_server_service.stop_all)
+    await to_thread.run_sync(image_generation_service.wait_until_idle)
     database.close()
 
 
@@ -37,7 +42,8 @@ app = FastAPI(
     description=(
         "Find models on Hugging Face, see what this machine can run, download them, "
         "manage the runtimes that run them, and run them. Running models are served "
-        "with an OpenAI-compatible API at /v1, and at /chat in conversations the app keeps."
+        "with an OpenAI-compatible API at /v1, which makes images too, and at /chat in "
+        "conversations the app keeps."
     ),
     lifespan=lifespan,
 )
@@ -57,6 +63,7 @@ app.include_router(runtime_router, prefix="/runtimes/llama.cpp", tags=["Runtimes
 app.include_router(sd_runtime_router, prefix="/runtimes/stable-diffusion.cpp", tags=["Runtimes"])
 app.include_router(server_router, prefix="/servers", tags=["Servers"])
 app.include_router(inference_router, prefix="/v1", tags=["Inference"])
+app.include_router(image_router, prefix="/v1", tags=["Images"])
 app.include_router(chat_router, prefix="/chat", tags=["Conversations"])
 app.include_router(conversation_router, prefix="/conversations", tags=["Conversations"])
 

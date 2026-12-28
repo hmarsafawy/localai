@@ -15,6 +15,9 @@
 - A server mustn't outlive the app, or it goes on holding GPU memory and its
   port. They're stopped when the app shuts down, and on Windows they're also
   tied to the app's process, so they go even if the app is killed.
+- Making an image can need the GPU memory a model holds. The model is then
+  paused: its server is stopped, and the next request for it starts it again
+  with the same settings. The two take turns, by `gpu_turn`.
 """
 
 from __future__ import annotations
@@ -64,6 +67,7 @@ from services.memory_estimate import (
 from services.model_downloads import (
     AUTO,
     LANGUAGE_MODEL,
+    NONE,
     VISION_ENCODER,
     LocalModelNotFoundError,
     LocalSelection,
@@ -92,6 +96,7 @@ LOG_TAIL_BYTES = 256 * 1024
 FAILURE_SEARCH_LINES = 60
 ACTIVE_STATUSES = ("starting", "ready", "stopping")
 FINISHED_STATUSES = ("stopped", "failed")
+RESUME_POLL_SECONDS = 0.1
 
 # llama-fit-params takes a second or two, and longer when little fits.
 FIT_TIMEOUT_SECONDS = 120
@@ -131,6 +136,14 @@ class ServerStartError(Exception):
 
 class ModelNotRunningError(Exception):
     """No running server matches the model a request names, or several do."""
+
+
+class ModelPausedError(Exception):
+    """The model was stopped to free the GPU. `resume` starts it again."""
+
+    def __init__(self, server: ModelServer) -> None:
+        super().__init__(f"{server.model_name} is paused.")
+        self.server = server
 
 
 class ModelLoadingError(Exception):
@@ -431,6 +444,7 @@ class _Server:
     gpu_name: str | None = None
     memory: ModelMemory | None = None
     stop_requested: bool = False
+    pause_requested: bool = False
     failure: str | None = None
     done: threading.Event = field(default_factory=threading.Event)
 
@@ -473,6 +487,10 @@ class LlamaServerService:
         # Launches between being checked and their server starting.
         self._launching: dict[str, _Use] = {}
         self._lock = threading.Lock()
+        # Held while an image is being made, and while a paused model loads, so
+        # neither takes the memory the other was counting on.
+        self.gpu_turn = threading.Lock()
+        self._shutting_down = False
         runtimes.add_busy_check(self._runtime_busy)
         library.add_busy_check(self._model_busy)
 
@@ -699,6 +717,9 @@ class LlamaServerService:
         server = _Server(
             info=info, signature=signature, process=process, gpu_name=plan.gpu_name, memory=plan.memory
         )
+        for other in self._servers.values():
+            if other.info.status == "paused" and other.info.model_name == info.model_name:
+                other.info.status = "stopped"  # This one takes its place.
         self._servers[server_id] = server
         self._prune_finished()
         threading.Thread(target=self._watch, args=(server,), name=f"llama-server-{server_id}", daemon=True).start()
@@ -821,6 +842,7 @@ class LlamaServerService:
         with self._lock:
             was_ready = server.info.ready_at is not None
             stopped = server.stop_requested
+            paused = server.pause_requested
         error = None
         if not stopped and server.failure:
             error = server.failure
@@ -830,7 +852,7 @@ class LlamaServerService:
             cause = f": {reason}" if reason else ". Its log may say why"
             error = f"llama-server {when} (exit code {exit_code}){cause}"
         with self._lock:
-            server.info.status = "stopped" if stopped else "failed"
+            server.info.status = "paused" if paused else "stopped" if stopped else "failed"
             server.info.exit_code = exit_code
             server.info.error = error
             server.info.stopped_at = _now()
@@ -842,6 +864,10 @@ class LlamaServerService:
         """Stops a server and waits for it to go, freeing its memory."""
         with self._lock:
             server = self._get(server_id)
+            # Stopped for good, even if it was only being paused.
+            server.pause_requested = False
+            if server.info.status == "paused":
+                server.info.status = "stopped"
             if server.info.status not in FINISHED_STATUSES:
                 server.stop_requested = True
                 server.info.status = "stopping"
@@ -854,6 +880,7 @@ class LlamaServerService:
     def stop_all(self) -> None:
         """For shutdown: asks every server to stop at once, then waits for them."""
         with self._lock:
+            self._shutting_down = True
             running = [server for server in self._servers.values() if server.info.status in ACTIVE_STATUSES]
             for server in running:
                 server.stop_requested = True
@@ -862,6 +889,77 @@ class LlamaServerService:
             _terminate(server.process)
         for server in running:
             _reap(server.process)
+
+    # Making room on the GPU
+
+    def on_gpu(self, gpu_name: str | None) -> list[ModelServer]:
+        """The servers holding memory on this GPU, the oldest first. One whose
+        GPU isn't known counts, as does every GPU when `gpu_name` is None."""
+        with self._lock:
+            return [
+                server.info.model_copy(deep=True)
+                for server in self._servers.values()
+                if server.info.status in ("starting", "ready")
+                and server.info.device != "none"
+                and server.info.backend != "cpu"
+                and (gpu_name is None or server.gpu_name in (None, gpu_name))
+            ]
+
+    def is_replying(self, server_id: str) -> bool:
+        """Whether it's in the middle of a reply, by what its slots are doing.
+        False if it can't say, as while it's loading."""
+        info = self.get(server_id)
+        try:
+            slots = self._http.get(f"{info.base_url}/slots").json()
+            return any(slot.get("is_processing") for slot in slots)
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+            return False
+
+    def pause(self, server_id: str) -> None:
+        """Stops a server until its model is asked for again."""
+        with self._lock:
+            server = self._get(server_id)
+            if server.info.status not in ("starting", "ready"):
+                return
+            server.stop_requested = server.pause_requested = True
+            server.info.status = "stopping"
+        _terminate(server.process)
+        _reap(server.process)
+        server.done.wait(STOP_TIMEOUT_SECONDS)
+
+    def resume(self, server_id: str) -> ModelServer:
+        """Starts a paused model again with the settings it had, and waits for
+        it to load. An image being made is waited for first."""
+        with self.gpu_turn:
+            paused = self.get(server_id)
+            if paused.status != "paused":
+                # Another request has started it, or someone has stopped it.
+                return self.find_running(paused.model_name)
+            if self._shutting_down:
+                raise ModelNotRunningError("The app is shutting down.")
+            try:
+                launched = self.launch(
+                    paused.repo_id,
+                    paused.quantization,
+                    paused.vision_encoder or NONE,
+                    context_size=paused.settings.context_size,
+                    gpu_layers=paused.settings.gpu_layers,
+                    port=paused.port if port_is_free(paused.port) else None,
+                    runtime_id=paused.runtime_id,
+                )
+            except Exception as error:
+                logger.warning("Could not start %s again: %s", paused.model_name, error)
+                raise ModelNotRunningError(
+                    f"{paused.model_name} was paused to make an image, and couldn't be started again: {error}"
+                ) from error
+            while (server := self.get(launched.id)).status == "starting":
+                time.sleep(RESUME_POLL_SECONDS)
+        if server.status != "ready":
+            raise ModelNotRunningError(
+                f"{server.model_name} was paused to make an image, and couldn't be started again: "
+                f"{server.error or 'it was stopped'}"
+            )
+        return server
 
     # Looking
 
@@ -877,22 +975,21 @@ class LlamaServerService:
     def find_running(self, model: str | None) -> ModelServer:
         """The server an API request is for. `model` is its `model_name`, or a
         repo id when only one of that repo's quantizations is running. Without
-        one, the only model running."""
+        one, the only model running. A paused one is raised as ModelPausedError
+        when nothing running matches."""
         with self._lock:
             live = [
                 server.info
                 for server in reversed(self._servers.values())
                 if server.info.status in ("starting", "ready")
             ]
-            if model:
-                wanted = model.casefold()
-                matches = [info for info in live if info.model_name.casefold() == wanted] or [
-                    info for info in live if info.repo_id.casefold() == wanted
-                ]
-            else:
-                matches = live
+            paused = [server.info for server in reversed(self._servers.values()) if server.info.status == "paused"]
+            matches = self._matching(live, model) or self._matching(paused, model)
+            live += paused
             if len(matches) == 1:
                 found = matches[0].model_copy(deep=True)
+                if found.status == "paused":
+                    raise ModelPausedError(found)
                 if found.status == "starting":
                     raise ModelLoadingError(f"{found.model_name} is still loading. Try again once it's ready.")
                 return found
@@ -904,6 +1001,15 @@ class LlamaServerService:
             raise ModelNotRunningError("No model is running. Launch one with POST /servers first.")
         names = ", ".join(info.model_name for info in live)
         raise ModelNotRunningError(f"{model} isn't running. Running: {names}. Launch it with POST /servers first.")
+
+    @staticmethod
+    def _matching(servers: list[ModelServer], model: str | None) -> list[ModelServer]:
+        if not model:
+            return list(servers)
+        wanted = model.casefold()
+        return [info for info in servers if info.model_name.casefold() == wanted] or [
+            info for info in servers if info.repo_id.casefold() == wanted
+        ]
 
     def logs(self, server_id: str, lines: int = 200) -> ServerLogs:
         info = self.get(server_id)
