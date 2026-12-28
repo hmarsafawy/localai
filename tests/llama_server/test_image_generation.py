@@ -1,0 +1,683 @@
+"""`POST /v1/images/generations`, and how it takes turns on the GPU with chat
+models. `sd-cli` is `FAKE_CLI`, which does what its "model" file says, and
+llama-server is `FAKE_SERVER`."""
+
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import psutil
+import pytest
+from fastapi.testclient import TestClient
+
+import main
+import routes.image_router as image_router
+import routes.inference_router as inference_router
+import services.image_generation as images_module
+from main import app
+from models.downloads import LocalComponent, LocalModelOption
+from models.hardware import GpuInfo
+from models.runtime import RuntimeDevice
+from services.image_generation import (
+    GIB,
+    ImageBusyError,
+    ImageCancelledError,
+    ImageGenerationError,
+    ImageGenerationService,
+    ImageRequest,
+    failure_reason,
+    image_arguments,
+    memory_needed,
+    split_model_name,
+)
+from services.llama_runtime import LaunchableRuntime, RuntimeNotFoundError
+from services.llama_servers import LlamaServerService, ModelNotRunningError, ModelPausedError
+from services.model_downloads import LocalImageSelection, LocalModelNotFoundError
+from tests.llama_server.fakes import (
+    PYTHON,
+    REPO,
+    FakeHardware,
+    FakeLibrary,
+    app_served,
+    last_request,
+    local_proxy,
+    running,
+)
+
+IMAGE_REPO = "leejet/Z-Image-Turbo-GGUF"
+SD_RUNTIME = "sd-master-1352-400a530-bin-win-vulkan-x64"
+CARD = "AMD Radeon RX 9070 XT"
+
+FAKE_CLI = r'''
+import json, os, sys, time
+
+args = sys.argv[1:]
+def value(flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+model = value("--diffusion-model")
+with open(model, encoding="utf-8") as file:
+    behaviour = json.loads(file.read() or "{}")
+with open(value("--prompt-file"), encoding="utf-8", newline="") as file:
+    prompt = file.read()
+with open(model + ".runs.jsonl", "a", encoding="utf-8") as record:
+    record.write(json.dumps({"args": args, "prompt": prompt, "pid": os.getpid(), "started": time.time()}) + "\n")
+print("[INFO ] main.cpp:10 - loading", flush=True)
+time.sleep(behaviour.get("seconds", 0))
+if "fail" in behaviour:
+    print("[ERROR] stable-diffusion.cpp:99   - " + behaviour["fail"], flush=True)
+    print("[ERROR] main.cpp:700 - new_sd_ctx_t failed", flush=True)
+    sys.exit(1)
+for index in range(behaviour.get("makes", int(value("--batch-count")))):
+    with open(value("--output") % index, "wb") as image:
+        image.write(b"\x89PNG image %d" % index)
+'''
+
+
+class FakeSdRuntimes:
+    def __init__(self, runtime: LaunchableRuntime | None) -> None:
+        self.runtime = runtime
+        self.device: RuntimeDevice | None = RuntimeDevice(id="Vulkan0", name=CARD)
+        self.checks: list[Callable[[str], str | None]] = []
+        self.options = {"--attn-type"}
+
+    def add_busy_check(self, check: Callable[[str], str | None]) -> None:
+        self.checks.append(check)
+
+    def launchable(self) -> LaunchableRuntime:
+        if self.runtime is None:
+            raise RuntimeNotFoundError("No stable-diffusion.cpp runtime is active.")
+        return self.runtime
+
+    def cli_has_option(self, runtime: LaunchableRuntime, option: str) -> bool:
+        return option in self.options
+
+    def current_device(self, runtime: LaunchableRuntime, gpus: list[GpuInfo]) -> RuntimeDevice | None:
+        return self.device
+
+
+class FakeImageLibrary:
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.selection: LocalImageSelection | None = None
+        self.asked: list[tuple[str | None, str]] = []
+        self.checks: list = []
+
+    def add_busy_check(self, check) -> None:
+        self.checks.append(check)
+
+    def add(self, size_bytes: int = 4 * GIB, **behaviour) -> Path:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        model, vae, llm = (self.folder / name for name in ("z_image_turbo-Q4_K.gguf", "ae.safetensors", "qwen.gguf"))
+        model.write_text(json.dumps(behaviour), encoding="utf-8")
+        vae.write_bytes(b"vae")
+        llm.write_bytes(b"llm")
+        self.selection = LocalImageSelection(
+            repo_id=IMAGE_REPO,
+            family="Z-Image",
+            base_model="Tongyi-MAI/Z-Image-Turbo",
+            model=LocalModelOption(id="Q4_K", label="Q4_K", status="complete", path=str(model), size_bytes=size_bytes),
+            components=(
+                LocalComponent(flag="vae", repo_id="a/b", file="ae", status="complete", path=str(vae), size_bytes=1),
+                LocalComponent(flag="llm", repo_id="c/d", file="llm", status="complete", path=str(llm), size_bytes=2),
+            ),
+        )
+        return model
+
+    def local_image_selection(self, repo_id: str | None = None, quantization: str = "auto") -> LocalImageSelection:
+        self.asked.append((repo_id, quantization))
+        if self.selection is None:
+            raise LocalModelNotFoundError("No image model is in the library.")
+        return self.selection
+
+
+@pytest.fixture
+def image_library(tmp_path: Path) -> FakeImageLibrary:
+    return FakeImageLibrary(tmp_path / "image-files")
+
+
+@pytest.fixture
+def sd_runtimes(tmp_path: Path) -> FakeSdRuntimes:
+    return FakeSdRuntimes(
+        LaunchableRuntime(id=SD_RUNTIME, directory=tmp_path, backend="vulkan", gpu_device="Vulkan0")
+    )
+
+
+@pytest.fixture
+def images(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sd_runtimes: FakeSdRuntimes,
+    image_library: FakeImageLibrary,
+    hardware: FakeHardware,
+    service: LlamaServerService,
+) -> ImageGenerationService:
+    monkeypatch.setattr(images_module, "POLL_SECONDS", 0.02)
+    monkeypatch.setattr(images_module, "FREED_TIMEOUT_SECONDS", 0.2)
+    fake = tmp_path / "fake_sd_cli.py"
+    fake.write_text(FAKE_CLI, encoding="utf-8")
+    return ImageGenerationService(
+        runtimes=sd_runtimes,  # type: ignore[arg-type]
+        library=image_library,  # type: ignore[arg-type]
+        hardware=hardware,  # type: ignore[arg-type]
+        chat_models=service,
+        logs_dir=tmp_path / "image-logs",
+        command=lambda runtime: [PYTHON, str(fake)],
+    )
+
+
+@pytest.fixture
+def api(images: ImageGenerationService, service: LlamaServerService, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setattr(image_router, "service", images)
+    monkeypatch.setattr(inference_router, "servers", service)
+    monkeypatch.setattr(inference_router, "proxy", local_proxy())
+    monkeypatch.delenv("LOCALAI_API_KEY", raising=False)
+    return TestClient(app)
+
+
+def card(free_gib: float) -> GpuInfo:
+    return GpuInfo(
+        name=CARD, vendor="amd", kind="discrete", vram_total_bytes=16 * GIB, vram_free_bytes=int(free_gib * GIB)
+    )
+
+
+def free_once_stopped(hardware: FakeHardware, service: LlamaServerService, taken: float, freed: float) -> None:
+    """A card whose free memory goes from `taken` to `freed` GiB once no chat model is up."""
+
+    def get_hardware() -> SimpleNamespace:
+        up = any(server.status in ("starting", "ready", "stopping") for server in service.all_servers())
+        return SimpleNamespace(gpus=[card(taken if up else freed)])
+
+    hardware.get_hardware = get_hardware  # type: ignore[method-assign]
+
+
+def runs(model: Path) -> list[dict]:
+    path = Path(f"{model}.runs.jsonl")
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def value(run: dict, flag: str) -> str | None:
+    return run["args"][run["args"].index(flag) + 1] if flag in run["args"] else None
+
+
+def until(condition: Callable[[], object], timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def in_background(work: Callable[[], object]) -> tuple[threading.Thread, list]:
+    """Runs it on a thread. The list gets its result, or what it raised."""
+    outcome: list = []
+
+    def run() -> None:
+        try:
+            outcome.append(work())
+        except Exception as error:
+            outcome.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+# Making images
+
+
+def test_images_come_back_as_base64(api: TestClient, image_library: FakeImageLibrary, hardware: FakeHardware) -> None:
+    model = image_library.add()
+    hardware.gpus = [card(15)]
+    response = api.post(
+        "/v1/images/generations",
+        json={
+            "model": f"{IMAGE_REPO}:Q4_K",
+            "prompt": 'Un café, "déjà vu" 日本\nsecond line',
+            "n": 2,
+            "size": "768x1024",
+            "seed": 7,
+            "quality": "high",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [base64.b64decode(image["b64_json"]) for image in body["data"]] == [b"\x89PNG image 0", b"\x89PNG image 1"]
+    assert [image["seed"] for image in body["data"]] == [7, 8]
+    assert (body["size"], body["output_format"]) == ("768x1024", "png")
+    assert image_library.asked[-1] == (IMAGE_REPO, "Q4_K")
+
+    (run,) = runs(model)
+    # As it was written, and not on the command line.
+    assert run["prompt"] == 'Un café, "déjà vu" 日本\nsecond line'
+    assert not any("café" in argument for argument in run["args"])
+    assert (value(run, "--width"), value(run, "--height"), value(run, "--batch-count")) == ("768", "1024", "2")
+    # Z-Image Turbo's own settings.
+    assert (value(run, "--steps"), value(run, "--cfg-scale")) == ("8", "1.0")
+    assert Path(value(run, "--vae") or "").name == "ae.safetensors"
+    assert Path(value(run, "--llm") or "").name == "qwen.gguf"
+    # 15 GiB free, less half a GiB.
+    assert value(run, "--max-vram") == "Vulkan0=14.50"
+
+
+def test_only_a_prompt_is_needed_and_the_seed_changes(
+    api: TestClient, image_library: FakeImageLibrary, hardware: FakeHardware
+) -> None:
+    model = image_library.add()
+    hardware.gpus = [card(15)]
+    seeds = {api.post("/v1/images/generations", json={"prompt": "a cat"}).json()["data"][0]["seed"] for _ in range(2)}
+    assert len(seeds) == 2
+    assert {int(value(run, "--seed") or -1) for run in runs(model)} == seeds
+    assert value(runs(model)[0], "--width") == "1024"
+    assert image_library.asked[-1] == (None, "auto")
+
+
+def test_settings_asked_for_replace_the_models_own(image_library: FakeImageLibrary) -> None:
+    image_library.add()
+    assert image_library.selection is not None
+    request = ImageRequest("a cat", negative_prompt="dogs", steps=30, cfg_scale=0.0)
+    arguments = image_arguments(image_library.selection, request, 1, None, None)
+    run = {"args": arguments}
+    assert (value(run, "--steps"), value(run, "--cfg-scale")) == ("30", "0.0")
+    assert value(run, "--negative-prompt-file") == "negative_prompt.txt"
+    assert "--max-vram" not in arguments
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"prompt": ""},
+        {"prompt": "a cat", "n": 0},
+        {"prompt": "a cat", "n": 11},
+        {"prompt": "a cat", "size": "1000x1000"},
+        {"prompt": "a cat", "size": "128x128"},
+        {"prompt": "a cat", "size": "4096x4096"},
+        {"prompt": "a cat", "size": "big"},
+        {"prompt": "a cat", "response_format": "url"},
+        {"prompt": "a cat", "output_format": "webp"},
+        {"prompt": "a cat", "stream": True},
+        {"prompt": "a cat", "model": "../../secret"},
+        {"prompt": "a cat", "model": "owner/name:Q4:K"},
+    ],
+)
+def test_a_request_it_cant_do_is_refused(api: TestClient, image_library: FakeImageLibrary, body: dict) -> None:
+    model = image_library.add()
+    assert api.post("/v1/images/generations", json=body).status_code == 422
+    assert not runs(model)
+
+
+def test_errors_are_in_openais_format(
+    api: TestClient, image_library: FakeImageLibrary, sd_runtimes: FakeSdRuntimes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def post() -> httpx.Response:
+        return api.post("/v1/images/generations", json={"prompt": "a cat"})
+
+    response = post()
+    assert (response.status_code, response.json()["error"]["code"]) == (404, "model_not_found")
+
+    image_library.add(fail="alloc compute buffer failed")
+    response = post()
+    assert response.status_code == 500
+    error = response.json()["error"]
+    # The first error, which caused the other.
+    assert error["message"] == "sd-cli failed (exit code 1): alloc compute buffer failed"
+    assert error["code"] == "image_generation_failed"
+
+    sd_runtimes.runtime = None
+    assert "runtime is active" in post().json()["error"]["message"]
+
+    monkeypatch.setenv("LOCALAI_API_KEY", "app-secret")
+    assert post().status_code == 401
+
+
+def test_fewer_images_than_asked_for_is_an_error(images: ImageGenerationService, image_library: FakeImageLibrary) -> None:
+    image_library.add(makes=1)
+    with pytest.raises(ImageGenerationError, match=r"made 1 of 2 images.*\.log"):
+        images.generate(ImageRequest("a cat", count=2), threading.Event())
+
+
+def test_failure_reason_reads_the_first_error() -> None:
+    lines = ["[INFO ] a.cpp:1 - fine", "[ERROR] model.cpp:12   - no such file: 'x'", "[ERROR] main.cpp:3 - failed"]
+    assert failure_reason(lines) == "no such file: 'x'"
+    assert failure_reason(lines[:1]) is None
+    # As newer builds write it.
+    assert failure_reason(["[I] fine --- a.cpp:1", "[E] no such file: 'x' --- model.cpp:12"]) == "no such file: 'x'"
+
+
+@pytest.mark.parametrize(
+    ("backend", "options", "expected"),
+    [("vulkan", {"--attn-type"}, "auto,diffusion=off"), ("vulkan", set(), None), ("rocm", {"--attn-type"}, None)],
+)
+def test_flash_attention_is_off_on_vulkan(
+    images: ImageGenerationService,
+    image_library: FakeImageLibrary,
+    sd_runtimes: FakeSdRuntimes,
+    tmp_path: Path,
+    backend: str,
+    options: set[str],
+    expected: str | None,
+) -> None:
+    model = image_library.add()
+    sd_runtimes.options = options
+    sd_runtimes.runtime = LaunchableRuntime(id="sd", directory=tmp_path, backend=backend, gpu_device=None)
+    images.generate(ImageRequest("a cat"), threading.Event())
+    assert value(runs(model)[0], "--attn-type") == expected
+
+
+def test_split_model_name() -> None:
+    assert split_model_name(None) == (None, "auto")
+    assert split_model_name("a/b") == ("a/b", "auto")
+    assert split_model_name("a/b:Q4_K") == ("a/b", "Q4_K")
+
+
+# Taking turns
+
+
+def test_two_requests_dont_run_at_once(images: ImageGenerationService, image_library: FakeImageLibrary) -> None:
+    model = image_library.add(seconds=0.5)
+    threads = [in_background(lambda: images.generate(ImageRequest("a cat"), threading.Event())) for _ in range(2)]
+    for thread, _ in threads:
+        thread.join(20)
+    assert all(isinstance(outcome[0], list) for _, outcome in threads), threads
+    first, second = runs(model)
+    assert second["started"] - first["started"] >= 0.5
+
+
+def test_too_many_waiting_are_turned_away(
+    images: ImageGenerationService,
+    service: LlamaServerService,
+    image_library: FakeImageLibrary,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_library.add()
+    monkeypatch.setattr(images_module, "MAX_WAITING", 1)
+    cancelled = threading.Event()
+    with service.gpu_turn:
+        thread, outcome = in_background(lambda: images.generate(ImageRequest("a cat"), cancelled))
+        until(lambda: images._waiting == 1)
+        with pytest.raises(ImageBusyError, match="waiting already"):
+            images.generate(ImageRequest("a cat"), threading.Event())
+        # One that's waiting can be cancelled too.
+        cancelled.set()
+        thread.join(5)
+        assert isinstance(outcome[0], ImageCancelledError)
+
+
+def test_a_model_making_an_image_cant_be_deleted(
+    images: ImageGenerationService, image_library: FakeImageLibrary, sd_runtimes: FakeSdRuntimes
+) -> None:
+    model = image_library.add(seconds=0.5)
+    (model_busy,), (runtime_busy,) = image_library.checks, sd_runtimes.checks
+    assert model_busy(IMAGE_REPO, None) is None
+    thread, _ = in_background(lambda: images.generate(ImageRequest("a cat"), threading.Event()))
+    until(lambda: runs(model))
+    assert "making an image" in model_busy(IMAGE_REPO.lower(), None)
+    assert "making an image" in model_busy(IMAGE_REPO, {("diffusion_model", "Q4_K")})
+    assert model_busy(IMAGE_REPO, {("diffusion_model", "Q8_0")}) is None
+    assert model_busy("other/model", None) is None
+    assert "making an image" in runtime_busy(SD_RUNTIME)
+    thread.join(10)
+    assert model_busy(IMAGE_REPO, None) is None and runtime_busy(SD_RUNTIME) is None
+
+
+# Stopping
+
+
+def test_shutting_down_stops_the_image(images: ImageGenerationService, image_library: FakeImageLibrary) -> None:
+    model = image_library.add(seconds=60)
+    thread, outcome = in_background(lambda: images.generate(ImageRequest("a cat"), threading.Event()))
+    until(lambda: runs(model))
+    images.shutdown()
+    images.wait_until_idle()
+    assert not psutil.pid_exists(runs(model)[0]["pid"])
+    thread.join(5)
+    assert isinstance(outcome[0], ImageCancelledError)
+
+
+def test_the_app_stops_images_when_it_shuts_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(main.image_generation_service, "shutdown", lambda: calls.append("images"))
+    monkeypatch.setattr(main.llama_server_service, "stop_all", lambda: calls.append("servers"))
+    monkeypatch.setattr(main.database, "open", lambda: None)
+    monkeypatch.setattr(main.hardware_service, "preload", lambda: None)
+
+    async def aclose() -> None:
+        pass
+
+    monkeypatch.setattr(main.inference_proxy, "aclose", aclose)
+    with TestClient(app):
+        assert calls == []
+    assert calls == ["images", "servers"]
+
+
+def test_a_client_that_leaves_stops_the_image(
+    api: TestClient, service: LlamaServerService, image_library: FakeImageLibrary
+) -> None:
+    model = image_library.add(seconds=60)
+    with app_served() as url, httpx.Client(trust_env=False) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            client.post(f"{url}/v1/images/generations", json={"prompt": "a cat"}, timeout=httpx.Timeout(5, read=1.5))
+        until(lambda: not psutil.pid_exists(runs(model)[0]["pid"]))
+        # And the next one can have the GPU.
+        until(lambda: not service.gpu_turn.locked())
+
+
+# Making room
+
+
+def test_memory_needed_is_the_biggest_file_and_headroom(image_library: FakeImageLibrary) -> None:
+    image_library.add(size_bytes=4 * GIB)
+    assert image_library.selection is not None
+    assert memory_needed(image_library.selection) == 6 * GIB
+
+
+def test_a_chat_model_that_leaves_room_keeps_running(
+    images: ImageGenerationService,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    hardware: FakeHardware,
+) -> None:
+    library.add()
+    image_library.add()
+    hardware.gpus = [card(6)]
+    server = running(service)
+    images.generate(ImageRequest("a cat"), threading.Event())
+    assert service.get(server.id).status == "ready"
+
+
+def test_a_chat_model_in_the_way_is_paused_and_comes_back(
+    api: TestClient,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    hardware: FakeHardware,
+) -> None:
+    chat_model = library.add(reply="Back again")
+    model = image_library.add()
+    free_once_stopped(hardware, service, taken=3, freed=15)
+    server = running(service, context_size=4096)
+    assert api.post("/v1/images/generations", json={"prompt": "a cat"}).status_code == 200
+    assert value(runs(model)[0], "--max-vram") == "Vulkan0=14.50"
+
+    paused = service.get(server.id)
+    assert (paused.status, paused.error) == ("paused", None)
+    assert not psutil.pid_exists(server.pid or 0)
+    # It can still be chatted with, so it's still listed.
+    assert [entry["id"] for entry in api.get("/v1/models").json()["data"]] == [server.model_name]
+
+    # Its next message starts it again as it was.
+    message = {"model": server.model_name, "messages": [{"role": "user", "content": "Hello"}]}
+    response = api.post("/v1/chat/completions", json=message)
+    assert response.json()["choices"][0]["message"]["content"] == "Back again"
+    assert last_request(chat_model)["path"] == "/v1/chat/completions"
+    back = service.find_running(server.model_name)
+    assert back.id != server.id and back.settings == server.settings and back.runtime_id == server.runtime_id
+    assert service.get(server.id).status == "stopped"
+
+
+def test_models_are_paused_only_until_theres_room(
+    images: ImageGenerationService,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    hardware: FakeHardware,
+) -> None:
+    library.add()
+    library.add("ggml-org/tinygemma3-GGUF", "Q8_0")
+    image_library.add()
+    first, second = running(service), running(service, repo_id="ggml-org/tinygemma3-GGUF")
+
+    def get_hardware() -> SimpleNamespace:
+        return SimpleNamespace(gpus=[card(2 if service.get(first.id).status == "ready" else 8)])
+
+    hardware.get_hardware = get_hardware  # type: ignore[method-assign]
+    images.generate(ImageRequest("a cat"), threading.Event())
+    assert (service.get(first.id).status, service.get(second.id).status) == ("paused", "ready")
+
+
+def test_a_reply_is_finished_before_its_model_is_paused(
+    images: ImageGenerationService,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    hardware: FakeHardware,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replying = Path(f"{library.add()}.replying")
+    model = image_library.add()
+    hardware.gpus = [card(1)]
+    server = running(service)
+    replying.touch()
+    thread, outcome = in_background(lambda: images.generate(ImageRequest("a cat"), threading.Event()))
+    time.sleep(0.3)
+    assert service.get(server.id).status == "ready" and not runs(model)
+    replying.unlink()
+    thread.join(10)
+    assert isinstance(outcome[0], list) and service.get(server.id).status == "paused"
+
+    # One that goes on too long keeps its model, and the image is given up on.
+    again = service.resume(server.id)
+    replying.touch()
+    monkeypatch.setattr(images_module, "REPLY_TIMEOUT_SECONDS", 0.1)
+    with pytest.raises(ImageBusyError, match="still replying"):
+        images.generate(ImageRequest("a cat"), threading.Event())
+    assert service.get(again.id).status == "ready"
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_with_the_free_memory_unknown_the_chat_model_is_paused(
+    images: ImageGenerationService,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    hardware: FakeHardware,
+    known: bool,
+) -> None:
+    library.add()
+    model = image_library.add()
+    hardware.gpus = [card(15)] if known else []
+    server = running(service)
+    images.generate(ImageRequest("a cat"), threading.Event())
+    assert service.get(server.id).status == ("ready" if known else "paused")
+    assert (value(runs(model)[0], "--max-vram") is None) is not known
+
+
+def test_models_off_the_gpu_arent_paused(
+    images: ImageGenerationService,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    hardware: FakeHardware,
+    sd_runtimes: FakeSdRuntimes,
+    tmp_path: Path,
+) -> None:
+    library.add()
+    model = image_library.add()
+    hardware.gpus = [card(1)]
+    on_cpu = running(service, gpu_layers=0)
+    images.generate(ImageRequest("a cat"), threading.Event())
+    assert service.get(on_cpu.id).status == "ready"
+    service.stop(on_cpu.id)
+
+    # Nor is one on the GPU, for an image made on the CPU.
+    server = running(service)
+    sd_runtimes.runtime = LaunchableRuntime(id="cpu", directory=tmp_path, backend="cpu", gpu_device=None)
+    images.generate(ImageRequest("a cat"), threading.Event())
+    assert service.get(server.id).status == "ready"
+    assert value(runs(model)[-1], "--max-vram") is None
+
+
+# Paused models
+
+
+def paused(service: LlamaServerService, **launch) -> str:
+    server = running(service, **launch)
+    service.pause(server.id)
+    assert service.get(server.id).status == "paused"
+    return server.id
+
+
+def test_a_message_waits_for_the_image_to_be_done(service: LlamaServerService, library: FakeLibrary) -> None:
+    library.add()
+    server_id = paused(service)
+    with service.gpu_turn:
+        thread, outcome = in_background(lambda: service.resume(server_id))
+        time.sleep(0.2)
+        assert not outcome and len(service.all_servers()) == 1
+    thread.join(10)
+    assert outcome[0].status == "ready"
+
+
+def test_two_messages_start_it_once(service: LlamaServerService, library: FakeLibrary) -> None:
+    library.add()
+    server_id = paused(service)
+    threads = [in_background(lambda: service.resume(server_id)) for _ in range(2)]
+    for thread, _ in threads:
+        thread.join(10)
+    first, second = (outcome[0] for _, outcome in threads)
+    assert first.id == second.id and len(service.all_servers()) == 2
+
+
+def test_a_running_model_is_found_before_a_paused_one(service: LlamaServerService, library: FakeLibrary) -> None:
+    library.add()
+    library.add("ggml-org/tinygemma3-GGUF", "Q8_0")
+    server_id = paused(service)
+    with pytest.raises(ModelPausedError) as error:
+        service.find_running(None)
+    assert error.value.server.id == server_id
+    other = running(service, repo_id="ggml-org/tinygemma3-GGUF")
+    assert service.find_running(None).id == other.id
+    with pytest.raises(ModelPausedError):
+        service.find_running(REPO)
+
+
+def test_a_paused_model_can_be_stopped_or_launched(service: LlamaServerService, library: FakeLibrary) -> None:
+    library.add()
+    server_id = paused(service)
+    assert service.stop(server_id).status == "stopped"
+    with pytest.raises(ModelNotRunningError, match="No model is running"):
+        service.find_running(None)
+
+    server_id = paused(service)
+    launched = running(service, context_size=8192)
+    assert service.get(server_id).status == "stopped"
+    assert service.find_running(None).id == launched.id
+
+
+def test_a_paused_model_that_cant_come_back_says_why(service: LlamaServerService, library: FakeLibrary) -> None:
+    model = library.add()
+    server_id = paused(service)
+    model.unlink()
+    with pytest.raises(ModelNotRunningError, match="paused to make an image, and couldn't be started again.*deleted"):
+        service.resume(server_id)
+    model.write_text(json.dumps({"fail": "out of memory"}), encoding="utf-8")
+    with pytest.raises(ModelNotRunningError, match="couldn't be started again: .*out of memory"):
+        service.resume(server_id)

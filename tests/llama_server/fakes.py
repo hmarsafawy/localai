@@ -95,6 +95,9 @@ class Handler(BaseHTTPRequestHandler):
                 "modalities": {"vision": "--mmproj" in args},
                 "build_info": "b11960-fake",
             })
+        elif self.path == "/slots":
+            # Mid-reply for as long as the test keeps this file.
+            self.send(200, [{"id": 0, "is_processing": os.path.exists(model + ".replying")}])
         else:
             self.send(404, {})
 

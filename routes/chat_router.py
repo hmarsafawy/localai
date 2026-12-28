@@ -60,7 +60,9 @@ async def chat(request: ChatRequest) -> Response:
 
     A conversation answers one message at a time: another sent to it while a
     reply is being written is refused with 409. If the conversation's model has
-    been stopped, the reply says which are running; send one as `model`."""
+    been stopped, the reply says which are running; send one as `model`. If it
+    was paused to make an image, it's loaded again first, so the reply takes
+    longer to start."""
     conversation_id = request.conversation_id or new_conversation_id()
     try:
         with ExitStack() as held:
@@ -113,7 +115,7 @@ async def _send(request: ChatRequest, conversation_id: str) -> _Turn:
         history = History(model=None)
     else:
         history = await to_thread.run_sync(store.history, conversation_id)
-    server = find_server(request.model or history.model)
+    server = await find_server(request.model or history.model)
 
     new: list[Message] = []
     if request.system is not None:

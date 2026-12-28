@@ -28,7 +28,7 @@ class LocalComponent(BaseModel):
     """A file an image model needs besides its own, such as its VAE or a text
     encoder. Models that need the same file share one copy."""
 
-    # The `sd-server` flag it's given with: `vae`, `clip_l`, `t5xxl` or `llm`.
+    # The `sd-cli` flag it's given with: `vae`, `clip_l`, `t5xxl` or `llm`.
     flag: str
     repo_id: str
     # Its path in that repo.
@@ -49,6 +49,8 @@ class LocalModel(BaseModel):
     vision_encoders: list[LocalModelOption] = Field(default_factory=list)
     # An image model's: which stable-diffusion.cpp model it is (`FLUX.1`).
     image_family: str | None = None
+    # The repo its GGUFs were made from, when that's known.
+    base_model: str | None = None
     components: list[LocalComponent] = Field(default_factory=list)
 
 

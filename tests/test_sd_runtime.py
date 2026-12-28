@@ -18,7 +18,7 @@ import services.sd_runtime as sd_module
 from main import app
 from models.hardware import GpuInfo
 from models.jobs import JobInfo
-from services.github_runtimes import ParsedBuild, Verification, rank_builds
+from services.github_runtimes import LaunchableRuntime, ParsedBuild, Verification, rank_builds
 from services.jobs import JobStore
 from services.sd_runtime import (
     GITHUB_API,
@@ -130,6 +130,32 @@ def test_a_vulkan_build_that_sees_the_gpu_passes(monkeypatch: pytest.MonkeyPatch
     result = verify_runtime(tmp_path, "vulkan", [RX_9070, RADEON_IGPU])
     assert result.verified, result.error
     assert (result.version, result.commit, result.gpu_device) == (None, "9e2415c", "Vulkan0")
+
+
+def test_the_gpu_to_run_on_is_looked_up_again(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    runtime = LaunchableRuntime(id="sd", directory=tmp_path, backend="vulkan", gpu_device="Vulkan0")
+    service = SdRuntimeService(root=tmp_path)
+    # The iGPU comes first now, as when it's turned on in the BIOS.
+    answering(monkeypatch, "Vulkan0\tAMD Radeon(TM) Graphics\nVulkan1\tAMD Radeon RX 9070 XT\nCPU\tAMD Ryzen 7\n")
+    device = service.current_device(runtime, [RX_9070, RADEON_IGPU])
+    assert device is not None and device.id == "Vulkan1"
+    answering(monkeypatch, "CPU\tAMD Ryzen 7\n")
+    assert service.current_device(runtime, [RX_9070]) is None
+
+
+def test_an_option_is_looked_for_in_the_help_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    asked: list[tuple] = []
+
+    def run(*args: object) -> tuple[int, str]:
+        asked.append(args)
+        return 0, "  --attn-type <string>   auto|off\n  --fa   deprecated; use --attn-type flash\n"
+
+    monkeypatch.setattr(sd_module, "run_runtime_command", run)
+    runtime = LaunchableRuntime(id="sd", directory=tmp_path, backend="vulkan", gpu_device=None)
+    service = SdRuntimeService(root=tmp_path)
+    assert service.cli_has_option(runtime, "--attn-type")
+    assert not service.cli_has_option(runtime, "--attn")
+    assert len(asked) == 1
 
 
 def test_a_gpu_build_that_only_sees_the_cpu_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

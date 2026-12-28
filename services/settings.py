@@ -63,6 +63,10 @@ def llama_server_logs_dir() -> Path:
     return data_dir() / "logs" / "llama-server"
 
 
+def image_logs_dir() -> Path:
+    return data_dir() / "logs" / "stable-diffusion.cpp"
+
+
 def github_token() -> str | None:
     return os.getenv("GITHUB_TOKEN") or None
 

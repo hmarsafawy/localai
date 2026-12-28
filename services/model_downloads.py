@@ -175,6 +175,17 @@ class LocalSelection:
 
 
 @dataclass(frozen=True)
+class LocalImageSelection:
+    """A downloaded image model to run, with the files it needs."""
+
+    repo_id: str
+    family: str
+    base_model: str | None
+    model: LocalModelOption
+    components: tuple[LocalComponent, ...]
+
+
+@dataclass(frozen=True)
 class _ComponentFile:
     component: Component
     revision: str | None
@@ -188,6 +199,7 @@ class _ImagePlan:
     repo_id: str
     revision: str | None
     recipe: ImageRecipe
+    base_model: str | None
     model: _Choice
     components: tuple[_ComponentFile, ...]
     notes: tuple[str, ...] = ()
@@ -668,6 +680,7 @@ class ModelDownloadService:
             repo_id=repo_id,
             revision=revision,
             recipe=recipe,
+            base_model=requirements.resolved_from,
             model=model,
             components=self._component_files(recipe),
             notes=(note,) if note else (),
@@ -791,7 +804,11 @@ class ModelDownloadService:
             TEXT_TO_IMAGE_TASK,
             plan.revision,
             [plan.model],
-            extra={"image_family": plan.recipe.name, "components": self._component_records(plan)},
+            extra={
+                "image_family": plan.recipe.name,
+                "base_model": plan.base_model,
+                "components": self._component_records(plan),
+            },
         )
         for item in plan.components:
             self._record_files(
@@ -1558,6 +1575,7 @@ class ModelDownloadService:
             quantizations=[option for role, option in options if role in (LANGUAGE_MODEL, DIFFUSION_MODEL)],
             vision_encoders=[option for role, option in options if role == VISION_ENCODER],
             image_family=manifest.get("image_family"),
+            base_model=manifest.get("base_model"),
             components=[self._local_component(record) for record in manifest.get("components") or []],
         )
 
@@ -1606,6 +1624,33 @@ class ModelDownloadService:
         if vision is not None:
             self._check_runnable(model.repo_id, vision, downloading)
         return LocalSelection(repo_id=model.repo_id, model=chosen, vision=vision)
+
+    def local_image_selection(self, repo_id: str | None = None, quantization: str = AUTO) -> LocalImageSelection:
+        """The downloaded image model to run, which has to be complete along
+        with its components. Without a repo, the only one there is."""
+        if repo_id is None:
+            images = [model for model in self.library().models if model.task == TEXT_TO_IMAGE_TASK]
+            if not images:
+                raise LocalModelNotFoundError("No image model is in the library. Download one with POST /downloads first.")
+            if len(images) > 1:
+                names = ", ".join(model.repo_id for model in images)
+                raise LocalModelChoiceError(f"Several image models are downloaded: {names}. Send one of them as `model`.")
+            model = images[0]
+        else:
+            found = self._find_local(repo_id)
+            if found is None:
+                raise LocalModelNotFoundError(f"{repo_id} isn't in the library. Download it with POST /downloads first.")
+            model = found
+        if model.task != TEXT_TO_IMAGE_TASK or model.image_family is None:
+            raise LocalModelChoiceError(f"{model.repo_id} isn't an image model.")
+        chosen = self._pick_local_model(model, quantization)
+        self._check_runnable(model.repo_id, chosen, self._downloading_options(model.repo_id))
+        missing = [component.file for component in model.components if component.status != "complete"]
+        if missing:
+            raise LocalModelBusyError(
+                f"{model.repo_id} is missing {', '.join(missing)}. Start its download again to finish it."
+            )
+        return LocalImageSelection(model.repo_id, model.image_family, model.base_model, chosen, tuple(model.components))
 
     def _existing_folder(self, repo_id: str) -> Path | None:
         """The repo's folder, matched however it's capitalised, as it is on

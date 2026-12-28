@@ -65,7 +65,9 @@ class ModelServer(BaseModel):
     """A llama-server process running one downloaded model."""
 
     id: str
-    status: str = "starting"  # "starting" | "ready" | "stopping" | "stopped" | "failed"
+    # "starting" | "ready" | "stopping" | "stopped" | "failed", or "paused": stopped
+    # to free the GPU for an image, and started again by the next request for it.
+    status: str = "starting"
     repo_id: str
     quantization: str
     vision_encoder: str | None = None
