@@ -43,7 +43,7 @@ RUNTIME_ID = "llama-b11960-bin-win-rocm-10.0-x64"
 
 
 FAKE_SERVER = r'''
-import json, os, sys, threading, time
+import json, os, select, socket, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 args = sys.argv[1:]
@@ -149,6 +149,9 @@ class Handler(BaseHTTPRequestHandler):
             }})
         if not request.get("stream"):
             time.sleep(behaviour.get("word_seconds", 0) * len(words))
+            if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                # The client has gone, which the real one checks for as it writes.
+                return open(model + ".cancelled", "w").close()
             message = {"role": "assistant", "content": " ".join(words)}
             if thoughts:
                 message["reasoning_content"] = " ".join(thoughts)

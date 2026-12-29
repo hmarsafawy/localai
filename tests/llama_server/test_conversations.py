@@ -25,6 +25,7 @@ from services.conversations import (
     title_from,
 )
 from services.database import database
+from services.history_fit import REPLY_LIMIT_FIELDS
 from services.llama_servers import LlamaServerService
 from tests.llama_server.fakes import FakeLibrary, app_served, last_request, local_proxy, running
 
@@ -292,20 +293,43 @@ def let_go(conversation_id: str) -> Callable[[], bool]:
     return conversation_let_go
 
 
-def test_a_client_that_leaves_doesnt_lose_the_reply(
-    served: str, service: LlamaServerService, library: FakeLibrary
+@pytest.mark.parametrize("path", ["/chat", "/v1/chat/completions"])
+def test_a_client_that_leaves_stops_a_reply_that_isnt_streamed(
+    served: str, service: LlamaServerService, library: FakeLibrary, path: str
 ) -> None:
-    """A reply that isn't streamed is written and saved whole even so, and
-    can be read later."""
     # 5 words at 0.2 s each: a reply that takes a second.
-    library.add(reply="one two three four five", word_seconds=0.2)
+    model = library.add(reply="one two three four five", word_seconds=0.2)
     running(service)
-    with httpx.Client(trust_env=False, timeout=httpx.Timeout(5, read=0.3)) as client:
+    body = {"content": "Count to five"} if path == "/chat" else {"messages": [user("Count to five")]}
+    with httpx.Client(trust_env=False, timeout=httpx.Timeout(5, read=0.4)) as client:
         with pytest.raises(httpx.ReadTimeout):
-            client.post(f"{served}/chat", json={"content": "Count to five"})
-    [summary] = eventually(conversation_store.summaries)
-    assert summary.message_count == 2
-    assert conversation_store.history(summary.id).messages[1] == assistant("one two three four five")
+            client.post(f"{served}{path}", json=body)
+        # Let go before the reply would have been finished, so the next message can follow.
+        eventually(lambda: not conversation_store._busy, timeout=0.4)
+    eventually(Path(f"{model}.cancelled").exists)
+    # There's no telling how far it got, so nothing is kept.
+    assert conversation_store.summaries() == []
+
+
+@pytest.mark.parametrize(
+    ("fields", "limits"),
+    [
+        ({}, {"max_tokens": 16_384}),
+        ({"max_tokens": None}, {"max_tokens": 16_384}),
+        ({"max_tokens": 50}, {"max_tokens": 50}),
+        ({"max_tokens": -1}, {"max_tokens": -1}),
+        ({"n_predict": 20}, {"n_predict": 20}),
+        ({"max_completion_tokens": 30_000}, {"max_completion_tokens": 30_000}),
+    ],
+)
+def test_a_reply_has_a_limit_unless_the_request_sets_one(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary, fields: dict[str, Any], limits: dict[str, int]
+) -> None:
+    model = library.add()
+    running(service)
+    started(api, "Hello", **fields)
+    sent = json.loads(last_request(model)["body"])
+    assert {name: sent[name] for name in REPLY_LIMIT_FIELDS if name in sent} == limits
 
 
 def test_conversations_are_listed_newest_first(
