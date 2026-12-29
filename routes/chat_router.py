@@ -36,7 +36,7 @@ from starlette.background import BackgroundTask
 from models.servers import ModelServer
 from models.tools import ToolCall
 from routes.image_router import make_images
-from routes.inference_router import OpenAIError, find_server, open_upstream, require_api_key
+from routes.inference_router import OpenAIError, find_server, open_upstream, require_api_key, until_client_leaves
 from schemas.conversations import ChatImageRequest, ChatImageResponse, ChatRequest
 from services.chat_tools import MAX_TOOL_ROUNDS, TOOLS, Tool, checked, run_tool, without_tool_calls
 from services.conversations import (
@@ -49,7 +49,7 @@ from services.conversations import (
     new_conversation_id,
     now,
 )
-from services.history_fit import Fitted, Message, fit_history, reply_room
+from services.history_fit import Fitted, Message, fit_history, reply_room, with_reply_limit
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,7 @@ def _conversation_errors() -> Iterator[None]:
 
 
 @router.post("", response_class=JSONResponse)
-async def chat(request: ChatRequest) -> Response:
+async def chat(request: ChatRequest, http_request: Request) -> Response:
     """Replies to `content`, in a new conversation or, with `conversation_id`,
     in that one. The reply is llama-server's chat completion with
     `conversation_id` added. The id is also in the `Conversation-Id` header,
@@ -87,18 +87,22 @@ async def chat(request: ChatRequest) -> Response:
     reply is being written is refused with 409. If the conversation's model has
     been stopped, the reply says which are running; send one as `model`. If it
     was paused to make an image, it's loaded again first, so the reply takes
-    longer to start."""
+    longer to start.
+
+    Closing the connection stops the reply. What had come of a streamed one is
+    kept. A reply is stopped at 16,384 tokens, with the `finish_reason`
+    `length`, unless `max_tokens` sets another limit; -1 is none."""
     conversation_id = request.conversation_id or new_conversation_id()
     with _conversation_errors(), ExitStack() as held:
         # A new one too: a streamed reply's headers give its id away before
         # it's saved.
         held.enter_context(store.hold(conversation_id))
-        turn = await _start(request, conversation_id)
+        turn = await until_client_leaves(http_request, _start(request, conversation_id))
         if request.stream and turn.upstream.is_success:
             # From here the stream holds the conversation, until it has
             # saved the reply.
             return _StreamedReply(turn, held.pop_all()).response()
-        return await _whole_reply(turn)
+        return await until_client_leaves(http_request, _whole_reply(turn))
 
 
 @router.post("/images")
@@ -203,7 +207,12 @@ class _Turn:
         new = [*self._new, *(message for reply in self.rounds for message in reply.as_messages())]
         fitted = await _fit(self.server, fields, history, new)
         self.omitted = fitted.omitted
-        body = {**fields, "model": self.server.model_name, "messages": fitted.messages, "stream": self.request.stream}
+        body = {
+            **with_reply_limit(fields),
+            "model": self.server.model_name,
+            "messages": fitted.messages,
+            "stream": self.request.stream,
+        }
         self._upstream = await open_upstream(
             self.server, "/v1/chat/completions", json.dumps(body).encode(), {"content-type": "application/json"}
         )

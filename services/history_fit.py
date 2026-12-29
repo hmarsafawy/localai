@@ -27,9 +27,22 @@ REPLY_LIMIT_FIELDS = ("n_predict", "max_completion_tokens", "max_tokens")
 # the history keeps three quarters, and at most 4,096 tokens: about 3,000
 # English words at 0.75 words a token. The two meet at 16,384 tokens, the
 # context the app rates models for (16,384 / 4 = 4,096). It's room kept, not a
-# limit: a reply goes on until the context is full.
+# limit: a reply goes on until it reaches one, or the context is full.
 DEFAULT_REPLY_SHARE = 4
 DEFAULT_REPLY_TOKENS = 4096
+# Where a reply is stopped when the request sets no limit: about 12,000 English
+# words. Some models now and then never end a reply but repeat themselves, and
+# with nothing else to stop them that goes on until the context is full, which
+# can take the better part of an hour (docs/conversations.md).
+MAX_REPLY_TOKENS = 16_384
+
+
+def with_reply_limit(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """The request's fields, with a limit on the reply if they set none. -1 is
+    one they set: it means no limit."""
+    if any(settings.get(name) is not None for name in REPLY_LIMIT_FIELDS):
+        return dict(settings)
+    return {**settings, "max_tokens": MAX_REPLY_TOKENS}
 
 
 def reply_room(context_size: int, settings: Mapping[str, Any]) -> int:

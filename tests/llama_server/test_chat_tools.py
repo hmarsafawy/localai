@@ -21,6 +21,7 @@ import services.chat_tools as tools_module
 from models.tools import ToolCall
 from services.chat_tools import MAX_TOOL_ROUNDS, TOOLS, Tool, ToolError, checked, run_tool, without_tool_calls
 from services.conversations import conversation_store
+from services.history_fit import MAX_REPLY_TOKENS
 from services.llama_servers import LlamaServerService
 from tests.llama_server.fakes import FakeLibrary, app_served, running
 
@@ -327,6 +328,39 @@ def eventually(check: Callable[[], bool], tries: int = 500) -> None:
             return
         time.sleep(0.02)
     raise AssertionError("it didn't come true")
+
+
+def test_a_client_that_leaves_while_a_tool_runs_for_a_reply_that_isnt_streamed(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ended: list[str] = []
+
+    async def slow(arguments: Place) -> str:
+        try:
+            await anyio.sleep(60)
+        finally:
+            ended.append("stopped")
+        return "late"
+
+    monkeypatch.setitem(TOOLS, "current_time", Tool("current_time", "Slow.", Place, slow))
+    model = library.add(tool_rounds=[TOKYO])
+    running(service)
+    with app_served() as url, httpx.Client(trust_env=False, timeout=httpx.Timeout(5, read=1)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            client.post(f"{url}/chat", json={"content": "Hi"})
+        eventually(lambda: not conversation_store._busy)
+    assert ended == ["stopped"]
+    assert len(chats(model)) == 1
+    assert api.get("/conversations").json() == []
+
+
+def test_every_round_has_the_limit_on_the_reply(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary
+) -> None:
+    model = library.add(tool_rounds=[TOKYO])
+    running(service)
+    assert ask(api).status_code == 200
+    assert [request["max_tokens"] for request in chats(model)] == [MAX_REPLY_TOKENS] * 2
 
 
 def test_the_tools_are_listed(api: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:

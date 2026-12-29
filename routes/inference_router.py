@@ -8,9 +8,10 @@ so clients show their message."""
 
 import json
 import secrets
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from typing import Annotated, Any
 
+import anyio
 import httpx
 from anyio import to_thread
 from fastapi import APIRouter, Depends, Request
@@ -135,6 +136,38 @@ async def completions(request: Request) -> StreamingResponse:
     return await _forward(request, "/v1/completions")
 
 
+async def until_client_leaves[T](request: Request, work: Awaitable[T]) -> T:
+    """What `work` returns, unless the client leaves first: that cancels it,
+    which closes its connection to llama-server and so stops the reply being
+    written. The request's body must have been read already.
+
+    A streamed reply sees the client leave by itself, but only once it has
+    begun. One that isn't streamed comes when it's finished, and without this
+    it would go on being written for nobody."""
+    result: list[T] = []
+    failure: Exception | None = None
+    async with anyio.create_task_group() as tasks:
+
+        async def watch() -> None:
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+            tasks.cancel_scope.cancel()
+
+        tasks.start_soon(watch)
+        # Kept rather than raised here, where the task group would wrap it.
+        try:
+            result.append(await work)
+        except Exception as error:
+            failure = error
+        tasks.cancel_scope.cancel()
+    if failure is not None:
+        raise failure
+    if not result:
+        # Nobody gets this, but it's what the log shows.
+        raise OpenAIError(499, "The client left before the reply was finished.", code="client_closed_request")
+    return result[0]
+
+
 async def _forward(request: Request, path: str) -> StreamingResponse:
     body = await request.body()
     try:
@@ -147,7 +180,10 @@ async def _forward(request: Request, path: str) -> StreamingResponse:
     if model is not None and not isinstance(model, str):
         raise OpenAIError(400, "`model` must be a string.")
 
-    upstream = await open_upstream(await find_server(model), path, body, request.headers)
+    async def ask() -> httpx.Response:
+        return await open_upstream(await find_server(model), path, body, request.headers)
+
+    upstream = await until_client_leaves(request, ask())
     # Its own errors, such as a prompt longer than the context, are in OpenAI's
     # format already, so they go back as they are too.
     headers = {"cache-control": upstream.headers["cache-control"]} if "cache-control" in upstream.headers else None

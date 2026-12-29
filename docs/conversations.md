@@ -88,8 +88,32 @@ from then on.
 A new conversation is held too, from the moment its id is made, since a
 streamed reply's headers give the id out before the turn is saved.
 
-A client that leaves before a reply that isn't streamed comes doesn't stop it.
-The reply is written and saved, and is in `GET /conversations/{id}`.
+A client that leaves stops the reply, streamed or not, and the conversation can
+go on. What had come of a streamed reply is kept (see below). One that isn't
+streamed comes only when it's finished, so nothing of it is kept, and the
+message can be sent again. `/v1` stops the same way.
+
+### Replies that don't end
+
+Models now and then never end a reply but repeat themselves, small and heavily
+compressed ones most of all. So `/chat` stops a reply at 16,384 tokens, about
+12,000 English words, when the request sets no limit. It's saved as far as it
+got, with the `finish_reason` `length`.
+- **To set another limit,** send `max_tokens`. -1 is no limit.
+- **When the model uses tools,** each round has the limit to itself. A round that
+  reaches it ends the reply.
+- **`/v1` sets none,** since requests to it are passed on as they are.
+- **It isn't room kept for the reply** when the history is fitted to the
+  context (see [below](#when-the-history-outgrows-the-context)). A context of
+  16,384 or less ends the reply before the limit does.
+
+Why it's needed: Qwen3.5-9B (UD-IQ2_XXS), asked "What is my name?" in a
+conversation that said, wrote over 120,000 tokens in about 25 minutes before
+it was stopped by hand. Only its 227,328-token context would have ended it.
+Asked again 29 times with a limit of 1,500 tokens, it reached that limit 4 times,
+thinking the same thought over and over. The longest reply that ended by itself
+was 584 tokens. At the 115 tokens a second it began with, 16,384 tokens take
+about 2 and a half minutes.
 
 ### Streamed replies
 
@@ -152,7 +176,7 @@ budget = context − reply room
   - `max_tokens` 5 with `n_predict` 7 wrote 7 tokens;
   - `max_tokens` 5 with `max_completion_tokens` 6 wrote 6;
   - -1 in the first one set means no limit.
-- **Without a limit,** the reply room is a quarter of the context, up to
+- **When the request sets none,** the reply room is a quarter of the context, up to
   4,096 tokens:
 
 | Context | Reply room | Budget |
@@ -171,7 +195,7 @@ Why it's worked out this way:
   room for a long answer, or for a thinking model's reasoning and its answer.
 - **The two meet at 16,384,** the context the app rates models for.
 - **It's room kept, not a limit.** When the history is shorter, the reply
-  can run on until the context is full.
+  can run on to [its limit](#replies-that-dont-end), or until the context is full.
 - **A limit as big as the context** leaves no room for any of the history, so
   every earlier turn is left out. llama-server still takes it: b12359 accepted
   `max_tokens` 5,000 with a 2,048-token context, and stopped at the context's
@@ -393,8 +417,7 @@ header and show what it gets.
 | 409 `conversation_busy` | A reply or images are still being made for the conversation. It takes one message at a time, images too. |
 | 500 `image_not_saved` | The images were made but couldn't be written, as when the disk is full. |
 
-A client that leaves stops the images, unlike a chat reply that isn't streamed:
-they hold the GPU for much longer.
+A client that leaves stops the images.
 
 ## What's kept
 
