@@ -5,7 +5,9 @@ tests in this folder.
 tested: `/health` answers 503 while the model loads and 200 once it's ready, and
 a load failure logs `E` lines and exits with code 1. It counts a token a word,
 at `/tokenize` and in a reply's usage, and refuses a prompt longer than its
-context with the real one's error. What each fake does is read
+context with the real one's error. With `tool_rounds` in its file, it asks for
+tools as the real one does: each round is what it says and its calls, and it
+goes on to its reply after the last, or when it isn't sent any tools. What each fake does is read
 from its "model" file, and it records the arguments and environment it got, and
 every request it was sent (`last_request`). The fixtures that run it are in
 `conftest.py`."""
@@ -94,6 +96,7 @@ class Handler(BaseHTTPRequestHandler):
                 "total_slots": 4,
                 "modalities": {"vision": "--mmproj" in args},
                 "build_info": "b11960-fake",
+                **({"chat_template_caps": {"supports_tools": True, "supports_tool_calls": True}} if "tool_rounds" in behaviour else {}),
             })
         elif self.path == "/slots":
             # Mid-reply for as long as the test keeps this file.
@@ -132,8 +135,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.wfile.write(b'{"choices": [')
         request = json.loads(body)
         words = behaviour.get("reply", "Hello from the fake").split()
+        calls = []
+        if request.get("tools"):
+            # How many rounds this turn has had: the calls since the user's message.
+            had = 0
+            for m in request["messages"]:
+                had = 0 if m["role"] == "user" else had + ("tool_calls" in m)
+            if any(request.get(name) for name in ("grammar", "json_schema", "response_format")):
+                return self.send(400, {"error": {"code": 400, "message": "Cannot use custom grammar constraints with tools."}})
+            if had and "error_after_tools" in behaviour:
+                return self.send(400, {"error": {"code": 400, "message": behaviour["error_after_tools"]}})
+            rounds = behaviour.get("tool_rounds", [])
+            if had < len(rounds):
+                words = rounds[had]["say"].split()
+                calls = [
+                    {"type": "function", "id": "call-%d-%d" % (had, i), "function": {"name": name, "arguments": arguments}}
+                    for i, (name, arguments) in enumerate(rounds[had]["calls"])
+                ]
         thoughts = behaviour.get("reasoning", "").split()
-        finish_reason = behaviour.get("finish_reason", "stop")
+        finish_reason = behaviour.get("finish_reason", "tool_calls" if calls else "stop")
         # A token a word, for counts that are easy to check.
         prompt = request.get("prompt") or " ".join(m["content"] for m in request.get("messages", []))
         usage = {"prompt_tokens": len(prompt.split()), "completion_tokens": len(thoughts) + len(words)}
@@ -152,6 +172,8 @@ class Handler(BaseHTTPRequestHandler):
             message = {"role": "assistant", "content": " ".join(words)}
             if thoughts:
                 message["reasoning_content"] = " ".join(thoughts)
+            if calls:
+                message["tool_calls"] = calls
             choice = {"index": 0, "finish_reason": finish_reason, "message": message}
             return self.send(200, {"object": "chat.completion", "choices": [choice], "usage": usage})
         self.send_response(200)
@@ -161,6 +183,11 @@ class Handler(BaseHTTPRequestHandler):
         # As the real one streams: a word a chunk, the thinking first, then a
         # chunk with the finish_reason and timings, and usage only if asked for.
         deltas = [{"reasoning_content": word + " "} for word in thoughts] + [{"content": word + " "} for word in words]
+        for i, call in enumerate(calls):
+            # The name first, then the arguments in two pieces.
+            text = call["function"]["arguments"]
+            deltas.append({"tool_calls": [{**call, "index": i, "function": {**call["function"], "arguments": ""}}]})
+            deltas += [{"tool_calls": [{"index": i, "function": {"arguments": part}}]} for part in (text[:3], text[3:])]
         # As if one token of the prompt was in its cache.
         cached = min(1, usage["prompt_tokens"])
         timings = {"cache_n": cached, "prompt_n": usage["prompt_tokens"] - cached, "predicted_n": len(deltas)}

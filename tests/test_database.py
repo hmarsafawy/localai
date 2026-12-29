@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 import main
 from services import database as database_module, settings
-from services.conversations import ConversationStore, Reply, now
+from services.conversations import ConversationStore, now
 from services.database import Database, DatabaseError, DatabaseVersionError, NetworkDriveError
 from services.inference_proxy import InferenceProxy
 from services.migrations import MIGRATIONS
@@ -224,13 +224,20 @@ def test_the_app_opens_its_database_in_the_data_folder_at_startup(
     assert not database.is_open
 
 
-def test_a_database_from_before_images_keeps_its_conversations(tmp_path: Path) -> None:
-    old = Database(tmp_path / "app.db", MIGRATIONS[:1])
-    store = ConversationStore(old)
-    reply = Reply("Hello Sam")
-    store.save_turn("a", new=True, model="m", system=None, message="I'm Sam", asked_at=now(), reply=reply)
+@pytest.mark.parametrize("version", range(1, len(MIGRATIONS)))
+def test_a_database_from_an_older_app_keeps_its_conversations(tmp_path: Path, version: int) -> None:
+    old = Database(tmp_path / "app.db", MIGRATIONS[:version])
+    with old.transaction() as connection:
+        connection.execute("INSERT INTO conversations VALUES ('a', 'Hi', 'm', ?, ?)", (now(), now()))
+        connection.executemany(
+            "INSERT INTO messages (conversation_id, role, created_at, content) VALUES ('a', ?, ?, ?)",
+            [("user", now(), "I'm Sam"), ("assistant", now(), "Hello Sam")],
+        )
     old.close()
     updated = Database(tmp_path / "app.db")
     messages = ConversationStore(updated).get("a").messages
-    assert [(message.content, message.images) for message in messages] == [("I'm Sam", []), ("Hello Sam", [])]
+    assert [(message.content, message.images, message.tool_calls) for message in messages] == [
+        ("I'm Sam", [], []),
+        ("Hello Sam", [], []),
+    ]
     updated.close()

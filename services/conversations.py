@@ -11,6 +11,8 @@
 - Images are a turn too: the prompt as the user's message, and a reply holding
   the pictures. Most chat models can't see pictures, so the reply's text is a
   note saying what was made, which is what the model is sent with the history.
+- A turn in which the model used tools has a reply for each time it asked for
+  some, holding the calls and their results, and then its last one.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from models.conversations import Conversation, ConversationSummary, Message, MessageImage
+from models.tools import ToolCall
+from services.chat_tools import called, results
 from services.database import Database, database
 from services.image_generation import GeneratedImage
 from services.saved_images import SavedImages, saved_images
@@ -55,6 +59,8 @@ class Reply:
     finish_reason: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    # The tools it stopped to use. They have no results until they've been run.
+    tool_calls: tuple[ToolCall, ...] = ()
 
     @classmethod
     def from_completion(cls, completion: Any) -> Reply:
@@ -78,7 +84,17 @@ class Reply:
             finish_reason=_of_type(choice.get("finish_reason"), str),
             prompt_tokens=_of_type(usage.get("prompt_tokens"), int),
             completion_tokens=_of_type(usage.get("completion_tokens"), int),
+            tool_calls=_tool_calls(message.get("tool_calls"), choice.get("finish_reason")),
         )
+
+    def as_messages(self) -> list[dict[str, Any]]:
+        """The reply and its tools' results, for the model to go on from. Its
+        reasoning is sent back too: a thinking model goes on from that as well
+        until the turn is over."""
+        message: dict[str, Any] = {"role": "assistant", "content": self.content}
+        if self.reasoning:
+            message["reasoning_content"] = self.reasoning
+        return [{**message, "tool_calls": called(self.tool_calls)}, *results(self.tool_calls)]
 
 
 class ReplyRecorder:
@@ -95,6 +111,10 @@ class ReplyRecorder:
         self._content: list[str] = []
         self._reasoning: list[str] = []
         self.finish_reason: str | None = None
+        # The tool calls, by index, each as its id, name and arguments so far.
+        self._calls: dict[int, dict[str, str]] = {}
+        # How many pieces of tool calls have come.
+        self.call_pieces = 0
         self._usage: dict[str, Any] = {}
         self._timings: dict[str, Any] = {}
 
@@ -122,12 +142,27 @@ class ReplyRecorder:
                     self._content.append(content)
                 if isinstance(reasoning := delta.get("reasoning_content"), str):
                     self._reasoning.append(reasoning)
+                if isinstance(calls := delta.get("tool_calls"), list) and calls:
+                    self._read_calls(calls)
             if isinstance(finish_reason := choices[0].get("finish_reason"), str):
                 self.finish_reason = finish_reason
         if isinstance(usage := chunk.get("usage"), dict):
             self._usage = usage
         if isinstance(timings := chunk.get("timings"), dict):
             self._timings = timings
+
+    def _read_calls(self, pieces: list[Any]) -> None:
+        """The id and name come in a call's first piece, and its arguments bit by bit."""
+        self.call_pieces += 1
+        for piece in pieces:
+            if not isinstance(piece, dict):
+                continue
+            call = self._calls.setdefault(_of_type(piece.get("index"), int) or 0, {})
+            function = _of_type(piece.get("function"), dict) or {}
+            for name, value in (("id", piece.get("id")), ("name", function.get("name"))):
+                if isinstance(value, str) and value:
+                    call[name] = value
+            call["arguments"] = call.get("arguments", "") + (_of_type(function.get("arguments"), str) or "")
 
     def reply(self, unfinished: str) -> Reply | None:
         """What came, as a reply. If the model didn't finish it, `unfinished`
@@ -143,6 +178,10 @@ class ReplyRecorder:
             finish_reason=self.finish_reason or unfinished,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            tool_calls=_tool_calls(
+                [{"id": call.get("id"), "function": call} for _, call in sorted(self._calls.items())],
+                self.finish_reason,
+            ),
         )
 
     def _token_counts(self) -> tuple[int | None, int | None]:
@@ -169,7 +208,8 @@ class History:
     # As the model is sent them: `role` and `content`, in order. Reasoning is
     # left out, as thinking models' chat templates (Qwen3's, DeepSeek-R1's)
     # leave earlier turns' thinking out anyway.
-    messages: list[dict[str, str]] = field(default_factory=list)
+    # A reply that used tools has its `tool_calls`, followed by their results.
+    messages: list[dict[str, Any]] = field(default_factory=list)
 
 
 def new_conversation_id() -> str:
@@ -234,9 +274,16 @@ class ConversationStore:
             if row is None:
                 raise _not_found(conversation_id)
             messages = connection.execute(
-                "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id", (conversation_id,)
+                "SELECT id, role, content FROM messages WHERE conversation_id = ? ORDER BY id", (conversation_id,)
             ).fetchall()
-        return History(model=row[0], messages=[{"role": role, "content": content} for role, content in messages])
+            calls = _tool_calls_of(connection, conversation_id)
+        sent: list[dict[str, Any]] = []
+        for message_id, role, content in messages:
+            if message_id in calls:
+                sent += Reply(content, tool_calls=tuple(calls[message_id])).as_messages()
+            else:
+                sent.append({"role": role, "content": content})
+        return History(model=row[0], messages=sent)
 
     def save_turn(
         self,
@@ -247,25 +294,37 @@ class ConversationStore:
         system: str | None,
         message: str,
         asked_at: str,
-        reply: Reply,
+        replies: Sequence[Reply],
     ) -> None:
         """Saves the user's message and the reply, starting the conversation if
-        it's `new`."""
+        it's `new`. There's more than one of `replies` when the model used
+        tools: all but the last have `tool_calls`, with their results."""
         replied_at = now()
         with self._db.transaction() as connection:
             _insert_question(connection, conversation_id, new, model, system, message, asked_at, replied_at)
-            _insert(
-                connection,
-                conversation_id,
-                "assistant",
-                reply.content,
-                replied_at,
-                model=model,
-                reasoning=reply.reasoning,
-                finish_reason=reply.finish_reason,
-                prompt_tokens=reply.prompt_tokens,
-                completion_tokens=reply.completion_tokens,
-            )
+            for reply in replies:
+                message_id = _insert(
+                    connection,
+                    conversation_id,
+                    "assistant",
+                    reply.content,
+                    replied_at,
+                    model=model,
+                    reasoning=reply.reasoning,
+                    finish_reason=reply.finish_reason,
+                    prompt_tokens=reply.prompt_tokens,
+                    completion_tokens=reply.completion_tokens,
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO tool_calls (message_id, position, call_id, name, failed, arguments, result)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (message_id, position, call.id, call.name, call.failed, call.arguments, call.result or "")
+                        for position, call in enumerate(reply.tool_calls)
+                    ],
+                )
 
     def save_images(
         self,
@@ -359,7 +418,11 @@ class ConversationStore:
             images: dict[int, list[dict[str, Any]]] = {}
             for image in _images_of(connection, conversation_id):
                 images.setdefault(image["message_id"], []).append(image)
-        messages = [Message.model_validate({**row, "images": images.get(row["id"], [])}) for row in rows]
+            calls = _tool_calls_of(connection, conversation_id)
+        messages = [
+            Message.model_validate({**row, "images": images.get(row["id"], []), "tool_calls": calls.get(row["id"], [])})
+            for row in rows
+        ]
         return Conversation.model_validate({**found[0], "message_count": len(messages), "messages": messages})
 
     def delete(self, conversation_id: str) -> None:
@@ -418,6 +481,22 @@ def _images_of(connection: sqlite3.Connection, conversation_id: str) -> list[dic
     return _rows(cursor)
 
 
+def _tool_calls_of(connection: sqlite3.Connection, conversation_id: str) -> dict[int, list[ToolCall]]:
+    """Every tool call in the conversation, in order, by the message that asked for it."""
+    cursor = connection.execute(
+        """
+        SELECT message_id, call_id AS id, name, failed, arguments, result
+        FROM messages JOIN tool_calls ON tool_calls.message_id = messages.id
+        WHERE conversation_id = ? ORDER BY message_id, position
+        """,
+        (conversation_id,),
+    )
+    calls: dict[int, list[ToolCall]] = {}
+    for row in _rows(cursor):
+        calls.setdefault(row.pop("message_id"), []).append(ToolCall.model_validate(row))
+    return calls
+
+
 def _insert(
     connection: sqlite3.Connection,
     conversation_id: str,
@@ -442,6 +521,20 @@ def _insert(
     )
     assert cursor.lastrowid is not None
     return cursor.lastrowid
+
+
+def _tool_calls(calls: Any, finish_reason: Any) -> tuple[ToolCall, ...]:
+    """The tools a reply asked for, if that's what it stopped for. A reply cut
+    short partway through a call has only part of one, which can't be run."""
+    if finish_reason != "tool_calls" or not isinstance(calls, list):
+        return ()
+    found = []
+    for call in calls:
+        function = _of_type(call.get("function"), dict) if isinstance(call, dict) else None
+        if function is not None and isinstance(name := function.get("name"), str):
+            call_id = _of_type(call.get("id"), str) or uuid.uuid4().hex
+            found.append(ToolCall(id=call_id, name=name, arguments=_of_type(function.get("arguments"), str) or ""))
+    return tuple(found)
 
 
 def _of_type[T](value: Any, kind: type[T]) -> T | None:

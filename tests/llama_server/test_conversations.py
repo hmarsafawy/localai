@@ -360,7 +360,9 @@ def test_other_fields_go_on_to_llama_server(api: TestClient, service: LlamaServe
     [
         ({"content": "Hello", "messages": [user("Hello")]}, "`messages` can't be sent to /chat"),
         ({"content": "Hello", "prompt": "Hello"}, "`prompt` can't be sent to /chat"),
-        ({"content": "Hello", "tools": []}, "`tools` can't be sent to /chat"),
+        ({"content": "Hello", "tools": [{"type": "function"}]}, "`tools` takes names from GET /tools: current_time"),
+        ({"content": "Hello", "tools": ["rm"]}, "`tools` takes names"),
+        ({"content": "Hello", "tool_choice": "required"}, "`tool_choice` can't be sent to /chat"),
         ({"content": " \n "}, "The message is empty."),
         ({}, "Field required"),
     ],

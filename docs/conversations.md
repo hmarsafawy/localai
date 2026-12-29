@@ -35,7 +35,8 @@ POST /chat
 | `system` | The system prompt. New conversations only: one that's going on keeps the one it began with. |
 | Anything else | Passed on to llama-server as it is, such as `temperature`, `max_tokens` or `seed`. |
 | `messages`, `prompt` | Refused: the conversation supplies the messages. |
-| `tools`, `functions` | Refused: the history has no place for a tool's result, so a conversation that called one couldn't go on. Use `/v1`. |
+| `tools` | The names of the tools the model may use (see [Tools](#tools)). By default all of them, and none with `[]`. |
+| `functions`, `tool_choice` | Refused. For tools of your own, use `/v1`. |
 | `stream` | True streams the reply as server-sent events, as `/v1` does (see [Streamed replies](#streamed-replies)). |
 
 The reply's headers:
@@ -47,8 +48,8 @@ The reply's headers:
 
 What llama-server is sent, every turn:
 1. the system prompt, if there is one;
-2. every earlier message, in order, with its role and text, less the oldest
-   once they no longer fit (see below);
+2. every earlier message, in order, with its role and text, and any tools it
+   used with their results, less the oldest once they no longer fit (see below);
 3. the new message.
 
 A thinking model's reasoning is kept with its reply but not sent again. The
@@ -202,7 +203,7 @@ If the count fails, as on a llama-server without these endpoints, the whole
 history is sent, and llama-server's reply says if it's too long.
 
 **What's left out.** Whole turns, oldest first. A turn is a user message and
-the reply after it, so the roles still take turns: some chat templates, such
+the reply after it, with any tools it used, so the roles still take turns: some chat templates, such
 as Mistral's and Gemma's, refuse a history where they don't. The system prompt
 and the new message are always sent.
 - **The fewest turns** that make the prompt fit the budget are left out.
@@ -252,6 +253,83 @@ Counting cost about 20 ms a count here, through the app:
 A message of 2,455 tokens on its own got llama-server's 400 ("request (2455
 tokens) exceeds the available context size (2048 tokens)"). Nothing was
 saved.
+
+## Tools
+
+The model can use tools while it replies. It asks for one, the app runs it, and
+the model goes on with the result. `GET /tools` lists them:
+
+| Tool | What it does |
+|---|---|
+| `current_time` | The date, weekday and time, in the time zone of the computer the app runs on or in one the model names. |
+
+`services/chat_tools.py` holds them. A tool is a name, a description, its
+arguments as a pydantic model, and an async function that returns text. To add
+one, put it in `TOOLS`.
+
+**Which models can.** Those whose chat template has a place for tools, which
+llama-server reports and `GET /servers` shows as `loaded.tools`. Other models
+chat without them, whatever `tools` says, and are sent the history with earlier
+tool calls left out. A request that sets the reply's format
+(`response_format`, `json_schema` or `grammar`) gets no tools either, since
+llama-server refuses the two together.
+
+**The rounds.** Each time the model asks for tools is a round: they're run one
+after the other, and the model is asked again. It gets 5 rounds a reply, and is
+then sent no tools, so it has to answer. A tool gets 30 seconds. Whatever goes
+wrong with one, the model is told as its result, and the reply goes on.
+
+**What the client gets.**
+- **Not streamed:** the last completion, with every call in `tool_calls` at its
+  top level. Its `usage` is the last round's. `GET /conversations/{id}` has each
+  round's token counts.
+- **Streamed:** one stream, with one end. A chunk with a `tool_call` comes when a
+  tool starts, with a null `result`, and again when it's done:
+
+  ```json
+  {"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+   "tool_call": {"id": "…", "name": "current_time", "arguments": "{\"timezone\":\"Asia/Tokyo\"}", "result": null, "failed": false}}
+  ```
+
+  llama-server's own chunks about the calls are left out, because a client of
+  OpenAI's API would take them for calls it has to run. Text from before a tool
+  and after it comes with nothing in between, so start a new paragraph at a
+  `tool_call`.
+
+**What's saved.** Each round is a message, with what the model said and its
+`tool_calls` with their results, and the answer is the next message. All of it
+is one turn, saved together at the end. If a streamed reply ends early:
+
+| It ended | What's saved |
+|---|---|
+| While a tool ran | The rounds before it, and what the model said in this one |
+| After a tool, before any answer | The rounds, and an empty reply that's `stopped` or `interrupted` |
+
+An error after the tools have run comes as an event with an `error`, as
+llama-server's own do, and the stream ends without `[DONE]`.
+
+**What they cost.** The tools are described to the model in every prompt. On
+llama.cpp b12977, `current_time` added 106 tokens for LFM3-1.7B and 308 for
+Qwen3.5-9B, most of which is the template's own instructions for tools.
+It counts towards the context when the history is fitted.
+
+**How well models use them,** at temperature 0. There were 6 questions that need
+the time ("What day of the week is it today?") and 6 that don't ("Thanks,
+you're great!"):
+
+| Model | Thinking | Used when needed | Used when not |
+|---|---|---|---|
+| LFM3-1.7B (Q8_0) | on | 6 of 6 | 0 of 6 |
+| LFM3-1.7B (Q8_0) | off | 6 of 6 | 1 of 6 |
+| Qwen3.5-9B (UD-IQ2_XXS) | on | 4 of 6 | 0 of 6 |
+| Qwen3.5-9B (UD-IQ2_XXS) | off | 4 of 6 | 0 of 6 |
+
+When Qwen3.5, here squeezed to about 2 bits a weight, didn't use it, it made up a
+date, even after thinking that it needed the tool.
+
+The description matters. With only "Get the current date, weekday and time.",
+LFM3 without thinking used it for 3 of the 6 that don't need it, and Qwen3.5 for
+2 of the 6 that do.
 
 ## Images
 
@@ -333,11 +411,12 @@ How a title is cut, when the message is longer than 80 characters:
 Each message has:
 - **its role:** `system`, `user` or `assistant`;
 - **its text,** and a thinking model's **`reasoning`**;
+- **its `tool_calls`,** each with its `name`, `arguments`, `result` and whether it `failed` (see [Tools](#tools));
 - **its `images`,** each with its size, seed and `url`. The files are in `images` in the data folder (see [database.md](database.md));
 - **when it was sent:** a user's message when the app got it, a reply when it was saved;
 - and on replies, as llama-server reported them:
   - **`model`:** the model that wrote it;
-  - **`finish_reason`:** `stop` when the model ended the reply, `length` when it hit `max_tokens` or the end of the context. A streamed reply cut short is `stopped` or `interrupted` (see above);
+  - **`finish_reason`:** `stop` when the model ended the reply, `tool_calls` when it stopped to use tools, `length` when it hit `max_tokens` or the end of the context. A streamed reply cut short is `stopped` or `interrupted` (see above);
   - **`prompt_tokens`:** the whole prompt the model read: the system prompt, the history and the new message, laid out by the model's chat template;
   - **`completion_tokens`:** the reply's length in tokens.
 
@@ -352,5 +431,5 @@ question without its reply. Times are UTC, in ISO 8601 with microseconds.
 | `GET /conversations/{id}` | The conversation with every message, in order. |
 | `DELETE /conversations/{id}` | Deletes it with its messages and images, and gives the space back to the disk. 204, or 409 while a reply to it is being written. |
 
-`/chat`, `/conversations` and `/images` need `LOCALAI_API_KEY` when it's set, as `/v1`
+`/chat`, `/tools`, `/conversations` and `/images` need `LOCALAI_API_KEY` when it's set, as `/v1`
 does, since they hold what was said.

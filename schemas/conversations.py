@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from models.conversations import Conversation, ConversationSummary, Message
 from schemas.images import ImageSettings
+from services.chat_tools import TOOLS
 
 # Fields of OpenAI's chat request that /chat can't take, and why.
 REFUSED_FIELDS = {
@@ -14,10 +15,9 @@ REFUSED_FIELDS = {
         "own, use /v1/chat/completions."
     ),
     "prompt": "Send the message as `content`. For a plain completion, use /v1/completions.",
-    # The history has no place for a tool's result, so a conversation that
-    # called one couldn't go on.
-    "tools": "/chat doesn't call tools yet. Use /v1/chat/completions.",
-    "functions": "/chat doesn't call functions. Use /v1/chat/completions.",
+    "functions": "Send the names of the app's tools to allow, as `tools`. For your own, use /v1/chat/completions.",
+    # "required" would never let the model stop calling them.
+    "tool_choice": "The model decides. Send the names of the tools to allow, as `tools`, or none with [].",
 }
 
 
@@ -41,7 +41,8 @@ class ChatRequest(ConversationTurn):
     `model` defaults to the model that replied last in the conversation, and
     for a new one to the only model running. `system` sets a new conversation's
     system prompt. With `stream`, the reply comes as server-sent events, as at
-    `/v1`. Any other field, such as `temperature` or `max_tokens`, is passed on
+    `/v1`. `tools` names the tools the model may use, from `GET /tools`: all of
+    them by default, and none with `[]`. Any other field, such as `temperature` or `max_tokens`, is passed on
     to llama-server as it is."""
 
     model_config = ConfigDict(
@@ -52,6 +53,7 @@ class ChatRequest(ConversationTurn):
     model: str | None = Field(default=None, max_length=300)
     content: str
     stream: bool = False
+    tools: list[str] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -68,6 +70,18 @@ class ChatRequest(ConversationTurn):
         if not content.strip():
             raise ValueError("The message is empty.")
         return content
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def _known_tools(cls, tools: Any) -> Any:
+        if isinstance(tools, list):
+            unknown = [tool for tool in tools if not isinstance(tool, str) or tool not in TOOLS]
+            if unknown:
+                raise ValueError(
+                    f"`tools` takes names from GET /tools: {', '.join(TOOLS)}. For tools of your own, use "
+                    "/v1/chat/completions."
+                )
+        return tools
 
     @property
     def passed_on(self) -> dict[str, Any]:

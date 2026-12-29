@@ -770,10 +770,12 @@ class LlamaServerService:
             props = self._http.get(f"http://{HOST}:{port}/props").json()
             settings = props.get("default_generation_settings") or {}
             modalities = props.get("modalities") or {}
+            template = props.get("chat_template_caps") or {}
             return LoadedModel(
                 context_size=settings.get("n_ctx"),
                 slots=props.get("total_slots"),
                 vision=bool(modalities.get("vision")),
+                tools=bool(template.get("supports_tools") and template.get("supports_tool_calls")),
                 build=props.get("build_info"),
             )
         except (httpx.HTTPError, ValueError, AttributeError) as error:
