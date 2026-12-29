@@ -12,6 +12,7 @@ from routes.inference_router import OpenAIError, openai_error_handler, router as
 from routes.library_router import router as library_router
 from routes.model_download_router import router as model_download_router
 from routes.runtime_router import router as runtime_router
+from routes.saved_image_router import router as saved_image_router
 from routes.sd_runtime_router import router as sd_runtime_router
 from routes.server_router import router as server_router
 from routes.system_router import router as system_router
@@ -66,6 +67,7 @@ app.include_router(inference_router, prefix="/v1", tags=["Inference"])
 app.include_router(image_router, prefix="/v1", tags=["Images"])
 app.include_router(chat_router, prefix="/chat", tags=["Conversations"])
 app.include_router(conversation_router, prefix="/conversations", tags=["Conversations"])
+app.include_router(saved_image_router, prefix="/images", tags=["Conversations"])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
-"""`POST /v1/images/generations`, and how it takes turns on the GPU with chat
-models. `sd-cli` is `FAKE_CLI`, which does what its "model" file says, and
+"""`POST /v1/images/generations`, how it takes turns on the GPU with chat
+models, and `POST /chat/images`, which keeps the images in a conversation. `sd-cli` is `FAKE_CLI`, which does what its "model" file says, and
 llama-server is `FAKE_SERVER`."""
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import psutil
@@ -20,11 +21,14 @@ from fastapi.testclient import TestClient
 import main
 import routes.image_router as image_router
 import routes.inference_router as inference_router
+import services.conversations as conversations_module
 import services.image_generation as images_module
+import services.saved_images as saved_images_module
 from main import app
 from models.downloads import LocalComponent, LocalModelOption
 from models.hardware import GpuInfo
 from models.runtime import RuntimeDevice
+from services.conversations import image_note
 from services.image_generation import (
     GIB,
     ImageBusyError,
@@ -40,6 +44,7 @@ from services.image_generation import (
 from services.llama_runtime import LaunchableRuntime, RuntimeNotFoundError
 from services.llama_servers import LlamaServerService, ModelNotRunningError, ModelPausedError
 from services.model_downloads import LocalImageSelection, LocalModelNotFoundError
+from services.saved_images import SavedImages, saved_images
 from tests.llama_server.fakes import (
     PYTHON,
     REPO,
@@ -681,3 +686,201 @@ def test_a_paused_model_that_cant_come_back_says_why(service: LlamaServerService
     model.write_text(json.dumps({"fail": "out of memory"}), encoding="utf-8")
     with pytest.raises(ModelNotRunningError, match="couldn't be started again: .*out of memory"):
         service.resume(server_id)
+
+
+# In conversations
+
+
+def make(api: TestClient, prompt: str = "A red fox", **fields: Any) -> dict[str, Any]:
+    response = api.post("/chat/images", json={"prompt": prompt, **fields})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def image_files() -> list[Path]:
+    return sorted(saved_images.folder.glob("*"))
+
+
+def test_images_are_kept_in_a_conversation(api: TestClient, image_library: FakeImageLibrary) -> None:
+    image_library.add()
+    made = make(api, n=2, size="768x1024", seed=7, system="Be brief.")
+    reply = made["message"]
+    assert (reply["role"], reply["model"]) == ("assistant", f"{IMAGE_REPO}:Q4_K")
+    assert reply["content"] == '[Generated 2 images: "A red fox"]'
+    assert [(image["width"], image["height"], image["seed"]) for image in reply["images"]] == [
+        (768, 1024, 7),
+        (768, 1024, 8),
+    ]
+    for number, image in enumerate(reply["images"]):
+        response = api.get(image["url"])
+        assert (response.status_code, response.headers["content-type"]) == (200, "image/png")
+        assert response.content == b"\x89PNG image %d" % number
+
+    kept = api.get(f"/conversations/{made['conversation_id']}").json()
+    # No chat model has replied, so there's none for the next message to go to.
+    assert (kept["title"], kept["model"], kept["message_count"]) == ("A red fox", None, 3)
+    system, question, answer = kept["messages"]
+    assert (system["role"], system["content"]) == ("system", "Be brief.")
+    assert (question["role"], question["content"], question["images"]) == ("user", "A red fox", [])
+    assert answer == reply
+
+
+def test_the_chat_model_is_told_about_the_images(
+    api: TestClient,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    hardware: FakeHardware,
+) -> None:
+    chat_model = library.add(reply="Noted")
+    image_library.add()
+    free_once_stopped(hardware, service, taken=3, freed=15)
+    server = running(service)
+    conversation_id = api.post("/chat", json={"content": "I'm Sam"}).json()["conversation_id"]
+    assert make(api, conversation_id=conversation_id)["conversation_id"] == conversation_id
+    assert service.get(server.id).status == "paused"
+    assert api.get(f"/conversations/{conversation_id}").json()["model"] == server.model_name
+
+    # The next message goes to the chat model it had, not to the one that made the image.
+    response = api.post("/chat", json={"content": "Caption it", "conversation_id": conversation_id})
+    assert response.status_code == 200, response.text
+    assert json.loads(last_request(chat_model)["body"])["messages"] == [
+        {"role": "user", "content": "I'm Sam"},
+        {"role": "assistant", "content": "Noted"},
+        {"role": "user", "content": "A red fox"},
+        {"role": "assistant", "content": '[Generated an image: "A red fox"]'},
+        {"role": "user", "content": "Caption it"},
+    ]
+
+
+def test_a_long_prompt_is_cut_in_the_note() -> None:
+    assert image_note("a  red\nfox", 1) == '[Generated an image: "a red fox"]'
+    assert len(image_note("fox " * 1000, 1)) < 110
+
+
+def test_deleting_a_conversation_deletes_its_images(api: TestClient, image_library: FakeImageLibrary) -> None:
+    image_library.add()
+    gone, kept = make(api, n=2), make(api)
+    assert len(image_files()) == 3
+    assert api.delete(f"/conversations/{gone['conversation_id']}").status_code == 204
+    (left,) = kept["message"]["images"]
+    assert [path.stem for path in image_files()] == [left["id"]]
+    assert api.get(gone["message"]["images"][0]["url"]).status_code == 404
+    assert api.get(left["url"]).status_code == 200
+
+
+def test_a_file_in_use_is_deleted_once_its_let_go(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    images = SavedImages(tmp_path / "pictures")
+    images.write({"a": b"1", "b": b"2"})
+    unlink, failures = Path.unlink, [PermissionError("in use")] * 2
+
+    def in_use(path: Path, missing_ok: bool = False) -> None:
+        if failures:
+            raise failures.pop()
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(saved_images_module, "DELETE_RETRY_SECONDS", 0)
+    monkeypatch.setattr(Path, "unlink", in_use)
+    images.delete(["a", "b", "never-there"])
+    assert list(images.folder.iterdir()) == []
+
+
+def test_nothing_is_kept_when_the_images_fail(
+    api: TestClient, image_library: FakeImageLibrary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def post(**fields: Any) -> tuple[int, str]:
+        response = api.post("/chat/images", json={"prompt": "a cat", **fields})
+        return response.status_code, response.json()["error"]["code"]
+
+    model = image_library.add(fail="out of memory")
+    assert post() == (500, "image_generation_failed")
+    ran = len(runs(model))
+    assert post(conversation_id="0" * 32) == (404, "conversation_not_found")
+    assert len(runs(model)) == ran
+
+    image_library.add()
+    write, written = Path.write_bytes, []
+
+    def disk_full(path: Path, data: bytes) -> int:
+        if path.parent == saved_images.folder:
+            if written:
+                raise OSError(28, "No space left on device")
+            written.append(path)
+        return write(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_bytes", disk_full)
+        assert post(n=2) == (500, "image_not_saved")
+    assert written and image_files() == []
+
+    def broken(*args: Any, **kwargs: Any) -> int:
+        raise RuntimeError("the database failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(conversations_module, "_insert", broken)
+        with pytest.raises(RuntimeError, match="the database failed"):
+            post()
+    assert image_files() == []
+    assert api.get("/conversations").json() == []
+
+
+def test_a_conversation_is_held_while_its_images_are_made(
+    api: TestClient, image_library: FakeImageLibrary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conversation_id = (image_library.add(), make(api))[1]["conversation_id"]
+    model = image_library.add(seconds=60)
+    before = len(runs(model))
+    with app_served() as url, httpx.Client(trust_env=False, timeout=10) as client:
+        body = {"prompt": "a cat", "conversation_id": conversation_id}
+
+        def leave() -> None:
+            client.post(f"{url}/chat/images", json=body, timeout=httpx.Timeout(5, read=2))
+
+        thread, outcome = in_background(leave)
+        until(lambda: len(runs(model)) > before)
+        for response in (
+            client.post(f"{url}/chat/images", json=body),
+            client.post(f"{url}/chat", json={"content": "Hi", "conversation_id": conversation_id}),
+        ):
+            assert (response.status_code, response.json()["error"]["code"]) == (409, "conversation_busy")
+        assert client.delete(f"{url}/conversations/{conversation_id}").status_code == 409
+        thread.join(10)
+        # The client left, so it's stopped, nothing is saved, and the conversation can go on.
+        assert isinstance(outcome[0], httpx.ReadTimeout)
+        until(lambda: conversation_id not in conversations_module.conversation_store._busy)
+    assert not psutil.pid_exists(runs(model)[-1]["pid"])
+    assert api.get(f"/conversations/{conversation_id}").json()["message_count"] == 2
+    assert len(image_files()) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"prompt": " \n"},
+        {"prompt": "a cat", "size": "100x100"},
+        {"prompt": "a cat", "system": "Be brief.", "conversation_id": "0" * 32},
+    ],
+)
+def test_a_chat_image_it_cant_make_is_refused(api: TestClient, image_library: FakeImageLibrary, body: dict) -> None:
+    model = image_library.add()
+    assert api.post("/chat/images", json=body).status_code == 422
+    assert not runs(model)
+
+
+def test_only_kept_images_are_given_and_only_with_the_key(
+    api: TestClient, image_library: FakeImageLibrary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image_library.add()
+    (image,) = make(api)["message"]["images"]
+    # A file that's there without a record, and one asked for by a path.
+    (saved_images.folder / "stray.png").write_bytes(b"stray")
+    for name in ("stray", "0" * 32, "..%2Flocalai", "..%5Clocalai"):
+        assert api.get(f"/images/{name}").status_code == 404
+    monkeypatch.setenv("LOCALAI_API_KEY", "app-secret")
+    assert api.get(image["url"]).status_code == 401
+    assert api.post("/chat/images", json={"prompt": "a cat"}).status_code == 401
+    assert api.get(image["url"], headers={"Authorization": "Bearer app-secret"}).status_code == 200
+    saved_images.path(image["id"]).unlink()
+    response = api.get(image["url"], headers={"Authorization": "Bearer app-secret"})
+    assert (response.status_code, "gone" in response.json()["detail"]) == (404, True)

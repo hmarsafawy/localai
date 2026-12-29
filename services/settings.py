@@ -59,6 +59,11 @@ def database_path() -> Path:
     return data_dir() / "localai.db"
 
 
+def saved_images_dir() -> Path:
+    """The pictures made in conversations, which the database refers to."""
+    return data_dir() / "images"
+
+
 def llama_server_logs_dir() -> Path:
     return data_dir() / "logs" / "llama-server"
 
@@ -72,6 +77,6 @@ def github_token() -> str | None:
 
 
 def api_key() -> str | None:
-    """What requests to `/v1`, `/chat` and `/conversations` must send as a
-    bearer token. None leaves them open."""
+    """What requests to `/v1`, `/chat`, `/conversations` and `/images` must
+    send as a bearer token. None leaves them open."""
     return os.getenv("LOCALAI_API_KEY") or None

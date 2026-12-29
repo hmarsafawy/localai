@@ -110,6 +110,8 @@ class ImageRequest:
 class GeneratedImage:
     png: bytes
     seed: int
+    # The one that made it, as `owner/name:quantization`.
+    model: str
 
 
 def split_model_name(name: str | None) -> tuple[str | None, str]:
@@ -388,7 +390,8 @@ class ImageGenerationService:
                 # Killed by a signal, or by an exception on Windows.
                 made = "crashed" if exit_code < 0 or exit_code >= 0xC0000000 else "failed"
             raise ImageGenerationError(f"sd-cli {made} (exit code {exit_code}){cause}")
-        return [GeneratedImage(png, seed + index) for index, png in enumerate(images)]
+        model = f"{selection.repo_id}:{selection.model.id}"
+        return [GeneratedImage(png, seed + index, model) for index, png in enumerate(images)]
 
     def _wait(self, process: subprocess.Popen[bytes], cancelled: threading.Event) -> int:
         try:
