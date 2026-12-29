@@ -192,8 +192,10 @@ def test_chat_leaves_out_the_oldest_turn_once_it_doesnt_fit(client: httpx.Client
     limit that leaves just room for the whole prompt sends it all, and one
     token more leaves out the oldest turn."""
     model, context = gguf_server["model_name"], gguf_server["loaded"]["context_size"]
-    # A reply of a line: the limits here are thousands of tokens.
-    settings = {"temperature": 0, "seed": 1, "stop": ["\n"]}
+    # The limits here are thousands of tokens, and the model can use them all, so
+    # it's held to a reply that's always the same and short. A longer one would
+    # fill the context, and the next prompt wouldn't fit at all.
+    settings = {"temperature": 0, "grammar": 'root ::= "Green."'}
     first = client.post(
         "/chat", headers=AUTH, json={"model": model, "content": "My favourite colour is green.", **settings}
     )
@@ -224,7 +226,8 @@ def test_chat_leaves_out_the_oldest_turn_once_it_doesnt_fit(client: httpx.Client
     earlier = history()
     whole = prompt_tokens([*earlier, question])
     assert ask(context - whole + 1) == (2, prompt_tokens([*earlier[2:], question]))
-    assert len(history()) == 6
+    replies = [message["content"] for message in history() if message["role"] == "assistant"]
+    assert replies == ["Green."] * 3
     assert client.delete(f"/conversations/{conversation_id}", headers=AUTH).status_code == 204
 
 
