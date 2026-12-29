@@ -12,7 +12,9 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-Message = dict[str, str]
+# As a chat request has them. One with `tool_calls` is followed by their results,
+# with the role `tool`.
+Message = dict[str, Any]
 # The prompt's length in tokens: the messages laid out by the model's chat
 # template, as the model will read them.
 CountTokens = Callable[[list[Message]], Awaitable[int]]
@@ -60,7 +62,8 @@ def reply_room(context_size: int, settings: Mapping[str, Any]) -> int:
 @dataclass(frozen=True)
 class Fitted:
     messages: list[Message]
-    # How many of the history's messages were left out: the oldest.
+    # How many of the history's messages were left out: the oldest. Tools' results
+    # aren't counted, since the conversation keeps them in the message that asked.
     omitted: int
 
 
@@ -68,8 +71,8 @@ async def fit_history(history: Sequence[Message], new: Sequence[Message], budget
     """The messages to send: the history's system prompt, as many of its latest
     turns as fit in `budget` tokens with them, and the `new` messages.
 
-    A turn is a user message and the reply after it, and turns are left out
-    whole, so the roles still take turns: some chat templates (Mistral's,
+    A turn is a user message and the reply after it, with any tools it used, and
+    turns are left out whole, so the roles still take turns: some chat templates (Mistral's,
     Gemma's) refuse a history where they don't. The system prompt and the new
     message are always sent. If they don't fit even alone, every earlier turn
     is left out, and llama-server's reply says whether what's left fits the
@@ -101,7 +104,7 @@ async def fit_history(history: Sequence[Message], new: Sequence[Message], budget
             high = middle
         else:
             low = middle + 1
-    return Fitted(without(low), sum(len(turn) for turn in turns[:low]))
+    return Fitted(without(low), sum(message["role"] != "tool" for turn in turns[:low] for message in turn))
 
 
 def _turns(messages: Sequence[Message]) -> list[list[Message]]:
