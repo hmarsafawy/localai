@@ -52,6 +52,9 @@ class LoadedModel(BaseModel):
     # How many requests it serves at once.
     slots: int | None = None
     vision: bool = False
+    # Whether its chat template has a place for tools, so `/chat` can offer them.
+    # False too with builds that don't say.
+    tools: bool = False
     build: str | None = None
     # What the memory estimate says the whole model takes on the GPU at the
     # context it loaded, worked out from its files. Set when it runs on a GPU.

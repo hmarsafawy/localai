@@ -16,6 +16,7 @@ from routes.saved_image_router import router as saved_image_router
 from routes.sd_runtime_router import router as sd_runtime_router
 from routes.server_router import router as server_router
 from routes.system_router import router as system_router
+from routes.tool_router import router as tool_router
 from services.database import database
 from services.hardware import hardware_service
 from services.image_generation import image_generation_service
@@ -66,6 +67,7 @@ app.include_router(server_router, prefix="/servers", tags=["Servers"])
 app.include_router(inference_router, prefix="/v1", tags=["Inference"])
 app.include_router(image_router, prefix="/v1", tags=["Images"])
 app.include_router(chat_router, prefix="/chat", tags=["Conversations"])
+app.include_router(tool_router, prefix="/tools", tags=["Conversations"])
 app.include_router(conversation_router, prefix="/conversations", tags=["Conversations"])
 app.include_router(saved_image_router, prefix="/images", tags=["Conversations"])
 

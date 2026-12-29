@@ -56,4 +56,20 @@ CREATE TABLE images (
 CREATE UNIQUE INDEX images_by_message ON images (message_id, position);
 """
 
-MIGRATIONS: tuple[str, ...] = (CONVERSATIONS, IMAGES)
+# 3: the tools a chat model used (services/chat_tools.py). Each belongs to the
+# reply that asked for it, together with its result, so that neither is ever
+# without the other. `position` is its place among that reply's calls, from 0.
+TOOL_CALLS = """
+CREATE TABLE tool_calls (
+    message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    call_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    failed INTEGER NOT NULL,
+    arguments TEXT NOT NULL,
+    result TEXT NOT NULL,
+    PRIMARY KEY (message_id, position)
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (CONVERSATIONS, IMAGES, TOOL_CALLS)

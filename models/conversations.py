@@ -4,6 +4,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field, computed_field
 
+from models.tools import ToolCall
+
 
 class ConversationSummary(BaseModel):
     """A conversation as listed, without its messages."""
@@ -42,12 +44,16 @@ class Message(BaseModel):
     # For a reply with images, it's the note that tells the chat model about them.
     content: str
     images: list[MessageImage] = Field(default_factory=list)
+    # The tools the model asked for here. What it said once it had their results
+    # is the next message.
+    tool_calls: list[ToolCall] = Field(default_factory=list)
     # What a thinking model thought before replying. It's kept, but not sent
     # back to the model with the history.
     reasoning: str | None = None
     # The rest are set on replies only.
     model: str | None = None
-    # llama-server's: "stop" when the model ended the reply, "length" when it
+    # llama-server's: "stop" when the model ended the reply, "tool_calls" when it
+    # stopped to use tools, "length" when it
     # hit `max_tokens` or the end of the context. A streamed reply cut short is
     # "stopped" when the client left, and "interrupted" when llama-server
     # stopped partway.
