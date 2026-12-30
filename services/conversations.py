@@ -12,7 +12,8 @@
   the pictures. Most chat models can't see pictures, so the reply's text is a
   note saying what was made, which is what the model is sent with the history.
 - A turn in which the model used tools has a reply for each time it asked for
-  some, holding the calls and their results, and then its last one.
+  some, holding the calls and their results, and then its last one. If it made
+  images, the last one is a reply holding those.
 """
 
 from __future__ import annotations
@@ -115,7 +116,8 @@ class ReplyRecorder:
         self._calls: dict[int, dict[str, str]] = {}
         # How many pieces of tool calls have come.
         self.call_pieces = 0
-        self._usage: dict[str, Any] = {}
+        # Empty unless the client asked for it.
+        self.usage: dict[str, Any] = {}
         self._timings: dict[str, Any] = {}
 
     def feed(self, data: bytes) -> None:
@@ -147,7 +149,7 @@ class ReplyRecorder:
             if isinstance(finish_reason := choices[0].get("finish_reason"), str):
                 self.finish_reason = finish_reason
         if isinstance(usage := chunk.get("usage"), dict):
-            self._usage = usage
+            self.usage = usage
         if isinstance(timings := chunk.get("timings"), dict):
             self._timings = timings
 
@@ -190,8 +192,8 @@ class ReplyRecorder:
         its last chunk. Those split the prompt into the tokens it found in its
         cache (`cache_n`) and those it read (`prompt_n`), so the whole prompt is
         their sum. Both were checked against `usage` on b12359: 31 + 1 = 32."""
-        prompt = _of_type(self._usage.get("prompt_tokens"), int)
-        completion = _of_type(self._usage.get("completion_tokens"), int)
+        prompt = _of_type(self.usage.get("prompt_tokens"), int)
+        completion = _of_type(self.usage.get("completion_tokens"), int)
         cached = _of_type(self._timings.get("cache_n"), int)
         read = _of_type(self._timings.get("prompt_n"), int)
         if prompt is None and cached is not None and read is not None:
@@ -295,12 +297,18 @@ class ConversationStore:
         message: str,
         asked_at: str,
         replies: Sequence[Reply],
-    ) -> None:
+        image_prompts: Sequence[str] = (),
+        images: Sequence[GeneratedImage] = (),
+    ) -> Message | None:
         """Saves the user's message and the reply, starting the conversation if
         it's `new`. There's more than one of `replies` when the model used
-        tools: all but the last have `tool_calls`, with their results."""
+        tools: all but the last have `tool_calls`, with their results.
+
+        `images` that a tool made are a last reply of their own, as in
+        `save_images`, and it's returned. Raises OSError if their files can't be
+        written."""
         replied_at = now()
-        with self._db.transaction() as connection:
+        with self._files_of(images) as saved, self._db.transaction() as connection:
             _insert_question(connection, conversation_id, new, model, system, message, asked_at, replied_at)
             for reply in replies:
                 message_id = _insert(
@@ -325,6 +333,10 @@ class ConversationStore:
                         for position, call in enumerate(reply.tool_calls)
                     ],
                 )
+            if not images:
+                return None
+            note = image_note("; ".join(image_prompts), len(images))
+            return _insert_images(connection, conversation_id, note, images[0].model, replied_at, saved)
 
     def save_images(
         self,
@@ -334,8 +346,6 @@ class ConversationStore:
         system: str | None,
         prompt: str,
         asked_at: str,
-        width: int,
-        height: int,
         images: Sequence[GeneratedImage],
     ) -> Message:
         """Saves the prompt and the reply with its pictures, starting the
@@ -343,33 +353,27 @@ class ConversationStore:
         model stays the chat model it had. Raises OSError if the files can't
         be written."""
         replied_at = now()
-        content = image_note(prompt, len(images))
-        model = images[0].model
-        saved = [MessageImage(id=uuid.uuid4().hex, width=width, height=height, seed=image.seed) for image in images]
-        # The files first, so that no record is ever without its file.
-        self._images.write({record.id: image.png for record, image in zip(saved, images)})
+        with self._files_of(images) as saved, self._db.transaction() as connection:
+            _insert_question(connection, conversation_id, new, None, system, prompt, asked_at, replied_at)
+            note = image_note(prompt, len(images))
+            return _insert_images(connection, conversation_id, note, images[0].model, replied_at, saved)
+
+    @contextmanager
+    def _files_of(self, images: Sequence[GeneratedImage]) -> Iterator[list[MessageImage]]:
+        """Writes the pictures' files and yields their records, to be saved
+        inside it. The files come first, so that no record is ever without its
+        file, and they're deleted if the records aren't saved."""
+        saved = [
+            MessageImage(id=uuid.uuid4().hex, width=image.width, height=image.height, seed=image.seed)
+            for image in images
+        ]
+        if saved:
+            self._images.write({record.id: image.png for record, image in zip(saved, images)})
         try:
-            with self._db.transaction() as connection:
-                _insert_question(connection, conversation_id, new, None, system, prompt, asked_at, replied_at)
-                message_id = _insert(connection, conversation_id, "assistant", content, replied_at, model=model)
-                connection.executemany(
-                    "INSERT INTO images (id, message_id, position, width, height, seed) VALUES (?, ?, ?, ?, ?, ?)",
-                    [
-                        (image.id, message_id, position, image.width, image.height, image.seed)
-                        for position, image in enumerate(saved)
-                    ],
-                )
+            yield saved
         except BaseException:
             self._images.delete(image.id for image in saved)
             raise
-        return Message(
-            id=message_id,
-            role="assistant",
-            content=content,
-            images=saved,
-            model=model,
-            created_at=datetime.fromisoformat(replied_at),
-        )
 
     def image(self, image_id: str) -> bytes:
         """The picture's PNG. Only an id that's in the database is looked for
@@ -466,6 +470,33 @@ def _insert_question(
         if updated.rowcount == 0:
             raise _not_found(conversation_id)
     _insert(connection, conversation_id, "user", message, asked_at)
+
+
+def _insert_images(
+    connection: sqlite3.Connection,
+    conversation_id: str,
+    note: str,
+    model: str,
+    created_at: str,
+    images: list[MessageImage],
+) -> Message:
+    """The reply that holds the pictures, whose files are written already."""
+    message_id = _insert(connection, conversation_id, "assistant", note, created_at, model=model)
+    connection.executemany(
+        "INSERT INTO images (id, message_id, position, width, height, seed) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (image.id, message_id, position, image.width, image.height, image.seed)
+            for position, image in enumerate(images)
+        ],
+    )
+    return Message(
+        id=message_id,
+        role="assistant",
+        content=note,
+        images=images,
+        model=model,
+        created_at=datetime.fromisoformat(created_at),
+    )
 
 
 def _images_of(connection: sqlite3.Connection, conversation_id: str) -> list[dict[str, Any]]:

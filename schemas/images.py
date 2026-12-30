@@ -14,7 +14,7 @@ MAX_SIDE = 2048
 SIDE_STEP = 16
 
 _SIZE = re.compile(r"^(\d{1,5})x(\d{1,5})$")
-_MODEL_PATTERN = rf"{REPO_ID_PATTERN.removesuffix('$')}(?::{OPTION_PATTERN.removeprefix('^').removesuffix('$')})?$"
+IMAGE_MODEL_PATTERN = rf"{REPO_ID_PATTERN.removesuffix('$')}(?::{OPTION_PATTERN.removeprefix('^').removesuffix('$')})?$"
 
 
 class ImageSettings(BaseModel):
@@ -23,7 +23,7 @@ class ImageSettings(BaseModel):
     prompt: str = Field(min_length=1, max_length=32_000)
     # A downloaded image model's repo, with `:quantization` when several of it
     # are downloaded. By default the only one there is.
-    model: str | None = Field(default=None, pattern=_MODEL_PATTERN, max_length=400)
+    model: str | None = Field(default=None, pattern=IMAGE_MODEL_PATTERN, max_length=400)
     n: int = Field(default=1, ge=1, le=10)
     # `WIDTHxHEIGHT`, or `auto` for 1024x1024.
     size: str = DEFAULT_SIZE

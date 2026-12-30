@@ -5,7 +5,7 @@ from typing import Any, Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from models.conversations import Conversation, ConversationSummary, Message
-from schemas.images import ImageSettings
+from schemas.images import IMAGE_MODEL_PATTERN, ImageSettings
 from services.chat_tools import TOOLS
 
 # Fields of OpenAI's chat request that /chat can't take, and why.
@@ -42,8 +42,10 @@ class ChatRequest(ConversationTurn):
     for a new one to the only model running. `system` sets a new conversation's
     system prompt. With `stream`, the reply comes as server-sent events, as at
     `/v1`. `tools` names the tools the model may use, from `GET /tools`: all of
-    them by default, and none with `[]`. Any other field, such as `temperature` or `max_tokens`, is passed on
-    to llama-server as it is."""
+    them by default, and none with `[]`. `image_model` is the downloaded image
+    model for the tool that makes images, with `:quantization` when several of
+    it are downloaded; by default the only one there is. Any other field, such
+    as `temperature` or `max_tokens`, is passed on to llama-server as it is."""
 
     model_config = ConfigDict(
         extra="allow",
@@ -54,6 +56,7 @@ class ChatRequest(ConversationTurn):
     content: str
     stream: bool = False
     tools: list[str] | None = None
+    image_model: str | None = Field(default=None, pattern=IMAGE_MODEL_PATTERN, max_length=400)
 
     @model_validator(mode="before")
     @classmethod

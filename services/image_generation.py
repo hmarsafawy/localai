@@ -37,7 +37,13 @@ from datetime import datetime
 from pathlib import Path
 
 from models.hardware import GpuInfo
-from services.github_runtimes import LaunchableRuntime, RuntimeConflictError, runtime_environment, same_gpu_name
+from services.github_runtimes import (
+    LaunchableRuntime,
+    RuntimeConflictError,
+    RuntimeNotFoundError,
+    runtime_environment,
+    same_gpu_name,
+)
 from services.hardware import HardwareService, hardware_service
 from services.image_recipes import sampling_defaults
 from services.llama_servers import LlamaServerService, llama_server_service, read_log_tail
@@ -46,6 +52,7 @@ from services.model_downloads import (
     DIFFUSION_MODEL,
     IMAGE_HEADROOM_BYTES,
     LocalImageSelection,
+    LocalModelBusyError,
     LocalModelChoiceError,
     LocalModelNotFoundError,
     ModelDownloadService,
@@ -91,6 +98,19 @@ class ImageCancelledError(Exception):
     """The client left, or the app is shutting down."""
 
 
+# Every way `ImageGenerationService` says it can't make an image.
+IMAGE_ERRORS = (
+    ImageBusyError,
+    ImageCancelledError,
+    ImageGenerationError,
+    LocalModelBusyError,
+    LocalModelChoiceError,
+    LocalModelNotFoundError,
+    RuntimeConflictError,
+    RuntimeNotFoundError,
+)
+
+
 @dataclass(frozen=True)
 class ImageRequest:
     prompt: str
@@ -112,6 +132,8 @@ class GeneratedImage:
     seed: int
     # The one that made it, as `owner/name:quantization`.
     model: str
+    width: int
+    height: int
 
 
 def split_model_name(name: str | None) -> tuple[str | None, str]:
@@ -206,13 +228,18 @@ class ImageGenerationService:
     def logs_dir(self) -> Path:
         return self._logs_dir or image_logs_dir()
 
+    def check(self, model: str | None = None) -> None:
+        """Raises one of IMAGE_ERRORS if there's no such model to make images
+        with, or no build to run it. It doesn't wait for the GPU."""
+        self.library.local_image_selection(*split_model_name(model))
+        self.runtimes.launchable()
+
     def generate(self, request: ImageRequest, cancelled: threading.Event) -> list[GeneratedImage]:
         """Makes the images, returning once they're done. Setting `cancelled`
         stops it, wherever it has got to."""
-        repo_id, quantization = split_model_name(request.model)
         # So a bad request fails now, not when its turn comes.
-        self.library.local_image_selection(repo_id, quantization)
-        self.runtimes.launchable()
+        self.check(request.model)
+        repo_id, quantization = split_model_name(request.model)
         with self._turn(cancelled):
             selection = self.library.local_image_selection(repo_id, quantization)
             runtime = self.runtimes.launchable()
@@ -391,7 +418,9 @@ class ImageGenerationService:
                 made = "crashed" if exit_code < 0 or exit_code >= 0xC0000000 else "failed"
             raise ImageGenerationError(f"sd-cli {made} (exit code {exit_code}){cause}")
         model = f"{selection.repo_id}:{selection.model.id}"
-        return [GeneratedImage(png, seed + index, model) for index, png in enumerate(images)]
+        return [
+            GeneratedImage(png, seed + index, model, request.width, request.height) for index, png in enumerate(images)
+        ]
 
     def _wait(self, process: subprocess.Popen[bytes], cancelled: threading.Event) -> int:
         try:

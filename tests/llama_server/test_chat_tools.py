@@ -19,7 +19,17 @@ from pydantic import BaseModel
 
 import services.chat_tools as tools_module
 from models.tools import ToolCall
-from services.chat_tools import MAX_TOOL_ROUNDS, TOOLS, Tool, ToolError, checked, run_tool, without_tool_calls
+from services.chat_tools import (
+    GENERATE_IMAGE,
+    MAX_TOOL_ROUNDS,
+    TOOLS,
+    Tool,
+    ToolContext,
+    ToolError,
+    checked,
+    run_tool,
+    without_tool_calls,
+)
 from services.conversations import conversation_store
 from services.history_fit import MAX_REPLY_TOKENS
 from services.llama_servers import LlamaServerService
@@ -36,14 +46,16 @@ class Place(BaseModel):
 def tools(monkeypatch: pytest.MonkeyPatch) -> dict[str, Tool[Any]]:
     """`current_time` at a time that stands still, and a tool that fails."""
 
-    async def current_time(arguments: Place) -> str:
+    async def current_time(arguments: Place, _: ToolContext) -> str:
         if arguments.timezone == "Mars":
             raise ToolError("there's no Mars time.")
         return TIME
 
-    async def broken(arguments: Place) -> str:
+    async def broken(arguments: Place, _: ToolContext) -> str:
         raise RuntimeError("secret detail")
 
+    # It's there when an image model is, and is tested in test_image_generation.py.
+    monkeypatch.delitem(TOOLS, GENERATE_IMAGE)
     monkeypatch.setitem(TOOLS, "current_time", Tool("current_time", "The time.", Place, current_time))
     monkeypatch.setitem(TOOLS, "broken", Tool("broken", "Fails.", Place, broken))
     return TOOLS
@@ -302,7 +314,7 @@ def test_a_call_cut_short_isnt_run(api: TestClient, service: LlamaServerService,
 def test_a_client_that_leaves_while_a_tool_runs(
     api: TestClient, service: LlamaServerService, library: FakeLibrary, monkeypatch: pytest.MonkeyPatch, say: str
 ) -> None:
-    async def slow(arguments: Place) -> str:
+    async def slow(arguments: Place, _: ToolContext) -> str:
         await anyio.sleep(60)
         return "late"
 
@@ -335,7 +347,7 @@ def test_a_client_that_leaves_while_a_tool_runs_for_a_reply_that_isnt_streamed(
 ) -> None:
     ended: list[str] = []
 
-    async def slow(arguments: Place) -> str:
+    async def slow(arguments: Place, _: ToolContext) -> str:
         try:
             await anyio.sleep(60)
         finally:
@@ -371,13 +383,17 @@ def test_the_tools_are_listed(api: TestClient, monkeypatch: pytest.MonkeyPatch) 
     assert api.get("/tools").status_code == 401
 
 
-def test_a_tool_that_takes_too_long_is_given_up_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def slow(arguments: Place) -> str:
+def test_a_tool_that_takes_too_long_is_given_up_on() -> None:
+    async def slow(arguments: Place, _: ToolContext) -> str:
         await anyio.sleep(60)
         return "late"
 
-    monkeypatch.setattr(tools_module, "TOOL_TIMEOUT_SECONDS", 0.05)
-    done = anyio.run(run_tool, ToolCall(id="1", name="slow", arguments="{}"), {"slow": Tool("slow", "", Place, slow)})
+    done = anyio.run(
+        run_tool,
+        ToolCall(id="1", name="slow", arguments="{}"),
+        {"slow": Tool("slow", "", Place, slow, timeout=0.05)},
+        ToolContext(),
+    )
     assert done.failed and "took longer than" in (done.result or "")
 
 
@@ -402,7 +418,7 @@ def test_history_without_tool_calls_doesnt_change_the_original() -> None:
 
 
 def told(timezone: str = "") -> str:
-    return anyio.run(tools_module.current_time, tools_module.CurrentTimeArguments(timezone=timezone))
+    return anyio.run(tools_module.current_time, tools_module.CurrentTimeArguments(timezone=timezone), ToolContext())
 
 
 def test_current_time() -> None:
