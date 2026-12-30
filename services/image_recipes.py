@@ -55,6 +55,9 @@ class SamplingDefaults:
     cfg_scale: float
     sampling_method: str | None = None
     flow_shift: float | None = None
+    # The noise level at each step and after the last, for a model distilled to
+    # a fixed schedule. They only go with `steps` as it is here.
+    sigmas: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +77,16 @@ FLUX2_VAE = Component("vae", "Comfy-Org/flux2-klein-4B", "split_files/vae/flux2-
 KLEIN = SamplingDefaults(steps=4, cfg_scale=1.0)
 # The undistilled klein, which is what its repos call it.
 KLEIN_VARIANTS = (("klein-base", SamplingDefaults(steps=20, cfg_scale=4.0)),)
+
+KREA2_TURBO = SamplingDefaults(steps=8, cfg_scale=1.0, sampling_method="euler")
+KREA2_RAW = SamplingDefaults(steps=20, cfg_scale=7.0, sampling_method="euler")
+
+QWEN_IMAGE_21_TURBO = SamplingDefaults(
+    steps=8,
+    cfg_scale=1.0,
+    sampling_method="euler",
+    sigmas=(1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0.0),
+)
 
 RECIPES: tuple[ImageRecipe, ...] = (
     ImageRecipe(
@@ -116,6 +129,29 @@ RECIPES: tuple[ImageRecipe, ...] = (
         ),
         SamplingDefaults(steps=20, cfg_scale=2.5, sampling_method="euler", flow_shift=3.0),
         pipeline_classes=("QwenImagePipeline",),
+    ),
+    ImageRecipe(
+        "Qwen-Image 2.1",
+        (
+            # Not interchangeable with the first Qwen-Image's.
+            Component("vae", "Comfy-Org/Qwen-Image-2.1", "vae/qwen_image_2.1_vae_bf16.safetensors"),
+            Component("llm", "Qwen/Qwen3-VL-8B-Instruct-GGUF", "Qwen3VL-8B-Instruct-Q8_0.gguf"),
+        ),
+        SamplingDefaults(steps=20, cfg_scale=6.0, sampling_method="euler"),
+        (("turbo", QWEN_IMAGE_21_TURBO),),
+        pipeline_classes=("QwenImage21Pipeline",),
+    ),
+    ImageRecipe(
+        "Krea 2",
+        (
+            Component("vae", "Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/vae/wan_2.1_vae.safetensors"),
+            Component("llm", "Qwen/Qwen3-VL-4B-Instruct-GGUF", "Qwen3VL-4B-Instruct-Q8_0.gguf"),
+        ),
+        KREA2_RAW,
+        # A repo can hold both versions with Turbo as its base model, so a file
+        # that says it's the undistilled one comes first.
+        (("krea-2-base", KREA2_RAW), ("turbo", KREA2_TURBO)),
+        pipeline_classes=("Krea2Pipeline",),
     ),
 )
 

@@ -278,7 +278,13 @@ def test_flux2_klein_is_told_apart_by_its_base_model() -> None:
 
 @pytest.mark.parametrize(
     ("pipeline_class", "name"),
-    [("FluxPipeline", "FLUX.1"), ("ZImagePipeline", "Z-Image"), ("QwenImagePipeline", "Qwen-Image")],
+    [
+        ("FluxPipeline", "FLUX.1"),
+        ("ZImagePipeline", "Z-Image"),
+        ("QwenImagePipeline", "Qwen-Image"),
+        ("QwenImage21Pipeline", "Qwen-Image 2.1"),
+        ("Krea2Pipeline", "Krea 2"),
+    ],
 )
 def test_recipes_are_found_by_pipeline_class(pipeline_class: str, name: str) -> None:
     recipe = recipe_for(requirements("someone/model-gguf", pipeline_class))
@@ -303,6 +309,13 @@ def test_every_recipe_has_a_vae_and_a_text_encoder() -> None:
         ("Z-Image", ["someone/z", None, "z_image_turbo-Q4_K.gguf"], 8, 1.0),
         ("Z-Image", ["someone/Z-Image-GGUF"], 20, 5.0),
         ("Qwen-Image", ["QuantStack/Qwen-Image-GGUF"], 20, 2.5),
+        ("Qwen-Image 2.1", ["unsloth/Qwen-Image-2.1-GGUF", "Qwen/Qwen-Image-2.1"], 20, 6.0),
+        ("Qwen-Image 2.1", ["someone/quantized", "Qwen/Qwen-Image-2.1-Turbo"], 8, 1.0),
+        ("Krea 2", ["byteshape/Krea-2-Turbo-GGUF", "krea/Krea-2-Turbo"], 8, 1.0),
+        ("Krea 2", ["someone/quantized", "krea/Krea-2-Raw"], 20, 7.0),
+        # This repo has both, and names Turbo as its base model.
+        ("Krea 2", ["realrebelai/KREA-2_GGUFs", "krea/Krea-2-Turbo", "Krea-2-Base-Q8_0.gguf"], 20, 7.0),
+        ("Krea 2", ["realrebelai/KREA-2_GGUFs", "krea/Krea-2-Turbo", "Krea-2-Turbo-Q8_0.gguf"], 8, 1.0),
     ],
 )
 def test_each_version_of_a_model_has_its_own_settings(
@@ -310,6 +323,14 @@ def test_each_version_of_a_model_has_its_own_settings(
 ) -> None:
     defaults = sampling_defaults(family, names)
     assert defaults is not None and (defaults.steps, defaults.cfg_scale) == (steps, cfg_scale)
+
+
+def test_a_set_schedule_has_a_level_for_each_step_and_the_end() -> None:
+    settings = [recipe.defaults for recipe in RECIPES] + [item for recipe in RECIPES for _, item in recipe.variants]
+    schedules = [item for item in settings if item.sigmas is not None]
+    assert schedules
+    for item in schedules:
+        assert item.sigmas is not None and len(item.sigmas) == item.steps + 1 and item.sigmas[-1] == 0
 
 
 def test_an_unknown_family_has_no_settings() -> None:
