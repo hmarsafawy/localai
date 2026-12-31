@@ -92,22 +92,30 @@ class Tool[Arguments: BaseModel]:
 
 
 class CurrentTimeArguments(BaseModel):
-    timezone: str = Field(
-        default="", description="IANA name, such as Asia/Tokyo. Leave it out for the user's own time zone."
+    # A list for the same reason as `GenerateImageArguments.prompts`. The longest
+    # IANA name has 32 characters. The description starts with when not to use it,
+    # or small models ask for the example's time zone when there's no place.
+    timezones: list[Annotated[str, Field(max_length=40)]] = Field(
+        default=[],
+        max_length=5,
+        description="Only when the user names a place: its IANA name, such as Europe/Paris.",
     )
 
 
+def time_in(zone: ZoneInfo | None) -> str:
+    # Without a zone it's the app's computer's, which is the user's when it's the same one.
+    now = datetime.now(zone) if zone else datetime.now().astimezone()
+    return f"{now:%A} {now.day} {now:%B %Y, %H:%M:%S} (UTC{now:%:z})"
+
+
 async def current_time(arguments: CurrentTimeArguments, _: ToolContext) -> str:
-    name = arguments.timezone.strip()
-    if not name:
-        # The app's computer's, which is the user's when it's the same one.
-        now = datetime.now().astimezone()
-    else:
+    times = []
+    for name in filter(None, map(str.strip, arguments.timezones)):
         try:
-            now = datetime.now(ZoneInfo(name))
+            times.append(f"{name}: {time_in(ZoneInfo(name))}")
         except (KeyError, ValueError, OSError) as error:
             raise ToolError(f"{name!r} isn't an IANA time zone name, such as Europe/Paris.") from error
-    return f"{now:%A} {now.day} {now:%B %Y, %H:%M:%S} (UTC{now:%:z})"
+    return "\n".join(times) or time_in(None)
 
 
 # About a megapixel each, which is what image models are made for, in blocks of 16.
