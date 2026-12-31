@@ -417,21 +417,39 @@ def test_history_without_tool_calls_doesnt_change_the_original() -> None:
 # The tool itself, which the fixture above replaces in TOOLS only.
 
 
-def told(timezone: str = "") -> str:
-    return anyio.run(tools_module.current_time, tools_module.CurrentTimeArguments(timezone=timezone), ToolContext())
+def told(*timezones: str) -> str:
+    arguments = tools_module.CurrentTimeArguments(timezones=list(timezones))
+    return anyio.run(tools_module.current_time, arguments, ToolContext())
 
 
-def test_current_time() -> None:
-    pattern = r"\w+day (\d+ \w+ \d{4}, \d\d:\d\d:\d\d) \(UTC([+-]\d\d:\d\d)\)"
-    for zone in ("", "Asia/Tokyo", " Asia/Tokyo "):
-        match = re.fullmatch(pattern, told(zone))
-        assert match is not None, told(zone)
-        moment = datetime.strptime(f"{match[1]} {match[2]}", "%d %B %Y, %H:%M:%S %z")
-        assert abs((datetime.now().astimezone() - moment).total_seconds()) < 5
-        assert zone == "" or match[2] == "+09:00"
+def assert_is_now(text: str, offset: str | None = None) -> None:
+    match = re.fullmatch(r"\w+day (\d+ \w+ \d{4}, \d\d:\d\d:\d\d) \(UTC([+-]\d\d:\d\d)\)", text)
+    assert match is not None, text
+    moment = datetime.strptime(f"{match[1]} {match[2]}", "%d %B %Y, %H:%M:%S %z")
+    assert abs((datetime.now().astimezone() - moment).total_seconds()) < 5
+    assert offset is None or match[2] == offset
+
+
+@pytest.mark.parametrize("zones", [(), ("",), (" ",)])
+def test_current_time(zones: tuple[str, ...]) -> None:
+    assert_is_now(told(*zones))
+
+
+def test_current_time_in_other_places() -> None:
+    tokyo, dubai = told(" Asia/Tokyo ", "Asia/Dubai").splitlines()
+    assert_is_now(tokyo.removeprefix("Asia/Tokyo: "), "+09:00")
+    assert_is_now(dubai.removeprefix("Asia/Dubai: "), "+04:00")
 
 
 @pytest.mark.parametrize("zone", ["Mars/Base", "../../etc/passwd", "Europe", "C:/", "\0"])
 def test_a_time_zone_that_isnt_one(zone: str) -> None:
     with pytest.raises(ToolError, match="IANA"):
-        told(zone)
+        told("Asia/Tokyo", zone)
+
+
+def test_no_tool_takes_plain_text() -> None:
+    """Some templates write it without quotes, and small models then miss its
+    end and never stop. Inside a list it's written as JSON."""
+    for tool in (tools_module.CurrentTimeArguments, tools_module.GenerateImageArguments):
+        for name, argument in tool.model_json_schema()["properties"].items():
+            assert argument["type"] != "string", name

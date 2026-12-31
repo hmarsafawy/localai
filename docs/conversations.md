@@ -286,7 +286,7 @@ the model goes on with the result. `GET /tools` lists them:
 
 | Tool | What it does |
 |---|---|
-| `current_time` | The date, weekday and time, in the time zone of the computer the app runs on or in one the model names. |
+| `current_time` | The date, weekday and time, in the time zone of the computer the app runs on or in up to 5 others the model names. |
 | `generate_image` | Makes 1 to 4 images from prompts the model writes, and ends the reply with them (see [Images the model makes](#images-the-model-makes)). |
 
 `services/chat_tools.py` holds them. A tool is a name, a description, its
@@ -315,7 +315,7 @@ wrong with one, the model is told as its result, and the reply goes on.
 
   ```json
   {"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
-   "tool_call": {"id": "…", "name": "current_time", "arguments": "{\"timezone\":\"Asia/Tokyo\"}", "result": null, "failed": false}}
+   "tool_call": {"id": "…", "name": "current_time", "arguments": "{\"timezones\":[\"Asia/Tokyo\"]}", "result": null, "failed": false}}
   ```
 
   llama-server's own chunks about the calls are left out, because a client of
@@ -336,28 +336,35 @@ An error after the tools have run comes as an event with an `error`, as
 llama-server's own do, and the stream ends without `[DONE]`.
 
 **What they cost.** The tools are described to the model in every prompt. On
-llama.cpp b12977, `current_time` added 106 tokens for LFM3-1.7B and 308 for
+llama.cpp b12977, `current_time` added 127 tokens for LFM3-1.7B and 330 for
 Qwen3.5-9B, most of which is the template's own instructions for tools.
 `generate_image` added 204 and 218 more, when there's an image model.
 It counts towards the context when the history is fitted.
 
-**How well models use them,** at temperature 0. There were 6 questions that need
-the time ("What day of the week is it today?") and 6 that don't ("Thanks,
-you're great!"):
+**How well models use `current_time`.** There were 4 questions about other places
+("What time is it in London and in Dubai?"), 4 about the user's own time ("What
+day of the week is it today?") and 4 that don't need it ("Thanks, you're
+great!"). Each was asked 5 times, or 3 with thinking: once at temperature 0, the
+rest at 0.7. A call is right if it names the places asked about, or none for the
+user's own time:
 
-| Model | Thinking | Used when needed | Used when not |
-|---|---|---|---|
-| LFM3-1.7B (Q8_0) | on | 6 of 6 | 0 of 6 |
-| LFM3-1.7B (Q8_0) | off | 6 of 6 | 1 of 6 |
-| Qwen3.5-9B (UD-IQ2_XXS) | on | 4 of 6 | 0 of 6 |
-| Qwen3.5-9B (UD-IQ2_XXS) | off | 4 of 6 | 0 of 6 |
+| Model | Thinking | Right, other places | Right, own time | Used when not needed |
+|---|---|---|---|---|
+| LFM3-1.7B (Q8_0) | on | 12 of 12 | 12 of 12 | 0 of 12 |
+| LFM3-1.7B (Q8_0) | off | 20 of 20 | 20 of 20 | 10 of 20 |
+| Qwen3.5-9B (UD-IQ2_XXS) | on | 11 of 12 | 10 of 12 | 0 of 12 |
+| Qwen3.5-9B (UD-IQ2_XXS) | off | 16 of 20 | 14 of 20 | 0 of 20 |
 
-When Qwen3.5, here squeezed to about 2 bits a weight, didn't use it, it made up a
-date, even after thinking that it needed the tool.
+When Qwen3.5, here squeezed to about 2 bits a weight, doesn't use it, it can make
+up a date, or go on until the limit on the reply.
 
-The description matters. With only "Get the current date, weekday and time.",
-LFM3 without thinking used it for 3 of the 6 that don't need it, and Qwen3.5 for
-2 of the 6 that do.
+Descriptions and argument types matter, so try a new tool on real models:
+- **Not plain text for an argument.** Qwen3.5's template writes it without quotes,
+  ending with a tag on a line of its own. When the model misses that, it goes on
+  writing inside the argument. A list, a number or a yes or no is written as JSON.
+- **Say when to leave an argument out first.** With "IANA name, such as
+  Asia/Tokyo. Leave it out for the user's own time zone.", Qwen3.5 without
+  thinking asked for Tokyo's time in 9 of its 10 calls about the user's own.
 
 ### Images the model makes
 
