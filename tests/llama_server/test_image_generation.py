@@ -10,6 +10,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -295,6 +296,20 @@ def test_settings_asked_for_replace_the_models_own(image_library: FakeImageLibra
     assert (value(run, "--steps"), value(run, "--cfg-scale")) == ("30", "0.0")
     assert value(run, "--negative-prompt-file") == "negative_prompt.txt"
     assert "--max-vram" not in arguments
+
+
+def test_a_set_schedule_is_only_used_for_its_own_number_of_steps(image_library: FakeImageLibrary) -> None:
+    image_library.add()
+    assert image_library.selection is not None
+    turbo = replace(image_library.selection, family="Qwen-Image 2.1", base_model="Qwen/Qwen-Image-2.1-Turbo")
+
+    def schedule(steps: int | None) -> str | None:
+        return value({"args": image_arguments(turbo, ImageRequest("a cat", steps=steps), 1, None, None)}, "--sigmas")
+
+    levels = schedule(None)
+    assert levels is not None and levels.startswith("1.0,0.978453,") and levels.endswith(",0.0")
+    assert schedule(8) == levels
+    assert schedule(12) is None
 
 
 @pytest.mark.parametrize(

@@ -180,6 +180,9 @@ def image_arguments(
         arguments += ["--sampling-method", defaults.sampling_method]
     if defaults.flow_shift is not None:
         arguments += ["--flow-shift", str(defaults.flow_shift)]
+    if defaults.sigmas is not None and request.steps in (None, defaults.steps):
+        # They decide the number of steps, whatever `--steps` says.
+        arguments += ["--sigmas", ",".join(map(str, defaults.sigmas))]
     arguments += ["--seed", str(seed), "--batch-count", str(request.count)]
     if device is not None and vram_free is not None:
         budget = max(vram_free - VRAM_MARGIN_BYTES, MIN_VRAM_BUDGET_BYTES)
