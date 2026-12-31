@@ -36,6 +36,7 @@ POST /chat
 | Anything else | Passed on to llama-server as it is, such as `temperature`, `max_tokens` or `seed`. |
 | `messages`, `prompt` | Refused: the conversation supplies the messages. |
 | `tools` | The names of the tools the model may use (see [Tools](#tools)). By default all of them, and none with `[]`. |
+| `image_model` | The image model for the tool that makes images: a downloaded one's repo, with `:quantization` when several of it are downloaded. By default the only one there is. |
 | `functions`, `tool_choice` | Refused. For tools of your own, use `/v1`. |
 | `stream` | True streams the reply as server-sent events, as `/v1` does (see [Streamed replies](#streamed-replies)). |
 
@@ -286,6 +287,7 @@ the model goes on with the result. `GET /tools` lists them:
 | Tool | What it does |
 |---|---|
 | `current_time` | The date, weekday and time, in the time zone of the computer the app runs on or in one the model names. |
+| `generate_image` | Makes 1 to 4 images from prompts the model writes, and ends the reply with them (see [Images the model makes](#images-the-model-makes)). |
 
 `services/chat_tools.py` holds them. A tool is a name, a description, its
 arguments as a pydantic model, and an async function that returns text. To add
@@ -300,7 +302,8 @@ llama-server refuses the two together.
 
 **The rounds.** Each time the model asks for tools is a round: they're run one
 after the other, and the model is asked again. It gets 5 rounds a reply, and is
-then sent no tools, so it has to answer. A tool gets 30 seconds. Whatever goes
+then sent no tools, so it has to answer. A tool gets 30 seconds, except the one
+that makes images, which gets as long as it takes. Whatever goes
 wrong with one, the model is told as its result, and the reply goes on.
 
 **What the client gets.**
@@ -335,6 +338,7 @@ llama-server's own do, and the stream ends without `[DONE]`.
 **What they cost.** The tools are described to the model in every prompt. On
 llama.cpp b12977, `current_time` added 106 tokens for LFM3-1.7B and 308 for
 Qwen3.5-9B, most of which is the template's own instructions for tools.
+`generate_image` added 204 and 218 more, when there's an image model.
 It counts towards the context when the history is fitted.
 
 **How well models use them,** at temperature 0. There were 6 questions that need
@@ -354,6 +358,85 @@ date, even after thinking that it needed the tool.
 The description matters. With only "Get the current date, weekday and time.",
 LFM3 without thinking used it for 3 of the 6 that don't need it, and Qwen3.5 for
 2 of the 6 that do.
+
+### Images the model makes
+
+With an image model downloaded and a stable-diffusion.cpp build installed, the
+chat model can make images itself. "Draw me a red fox in the snow" is then a
+message like any other. When several image models are downloaded, the request
+names one as `image_model`, and without it the tool isn't offered. A name that
+isn't there is an error, as at `/chat/images`.
+
+The model writes the `prompts`, one for each of 1 to 4 images, and can say that
+they're `wide` or `tall`:
+
+| Arguments | Size |
+|---|---|
+| Neither, or both | 1024×1024 |
+| `wide` | 1216×832 |
+| `tall` | 832×1216 |
+
+Each is about a megapixel, which is what image models are made for, with sides
+that are multiples of 16, as they need. Images with the same prompt are made
+together. For each different one, the image model is loaded again.
+
+**The images end the reply.** A chat model that's in the way on the GPU is
+paused while they're made. Asking it to go on would mean waiting for it to load
+again, only for it to say that the image is there. It's loaded for the next
+message instead. So:
+- **Used along with other tools,** the images have to wait: the model is told to
+  use the others first, as it would never get to use their results.
+- **If no image can be made,** the model is told why and goes on, loaded again
+  if it was paused. If only some can, the reply ends with those, and the call's
+  `result` says what went wrong.
+
+**What the client gets.** What the model said, `tool_calls` as for any tool, and
+`images`, each with its size, seed and `url`:
+- **Not streamed:** `images` is at the completion's top level, and empty when none
+  were made.
+- **Streamed:** it's in the last chunk, the one with the `finish_reason` `stop`:
+
+  ```json
+  {"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+   "images": [{"id": "b81c…", "width": 1024, "height": 1024, "seed": 7, "url": "/images/b81c…"}]}
+  ```
+
+  They're saved by then, so the `url` works at once.
+
+**What's saved** is the model's message with its tool call, then a reply with the
+`images`, the same as `/chat/images` saves. If the client leaves while an image
+is being made, it's stopped. If they can't be written, nothing is saved, and the
+error is `image_not_saved`.
+
+**How well models use it,** on llama.cpp b12977 at temperature 0, with thinking on
+and off. There were 6 messages that ask for a picture ("I need a logo for my
+coffee shop, a simple one"), 8 that don't ("Write a prompt I can paste into an
+image generator, about a dragon."), and 3 that ask for another after one was made
+("Make it night time instead"):
+
+| Model | Used when asked | Used when not | Used for another, after the tool's | After `/chat/images` |
+|---|---|---|---|---|
+| LFM3-1.7B (Q8_0) | 12 of 12 | 0 of 16 | 6 of 6 | 6 of 6 |
+| Qwen3.5-9B (UD-IQ2_XXS) | 12 of 12 | 0 of 16 | 6 of 6 | 5 of 6 |
+
+In the one that was missed, Qwen3.5 said it had made an image without making one.
+Neither copied the note about earlier images instead of using the tool.
+
+**Why the prompts are a list,** even for one image. Qwen3.5's template writes an
+argument that's plain text without quotes, and llama-server takes everything as
+part of it up to a `</parameter>` on a line of its own. The 2-bit Qwen3.5 often
+wrote that on the same line, and then went on for good. A list is written as
+JSON, where a prompt ends with its quote. The two on the same 3 requests, without
+thinking, cut off at 500 tokens:
+
+| Model | The prompt as text | As a list |
+|---|---|---|
+| Qwen3.5-9B (UD-IQ2_XXS) | 9 of 20 never ended | 0 of 20 |
+| LFM3-1.7B (Q8_0) | 0 of 36 | 0 of 36 |
+
+`wide` and `tall` are yes or no for the same reason. With a word for the shape
+instead, Qwen3.5 never ended 3 of 52 calls, and got the shape right in 35. With
+these it ended them all, and got 43 right. LFM3 got all 115 right both ways.
 
 ## Images
 

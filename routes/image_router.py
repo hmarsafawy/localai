@@ -8,6 +8,8 @@ from __future__ import annotations
 import base64
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import anyio
 from anyio import to_thread
@@ -63,8 +65,15 @@ async def make_images(body: ImageSettings, request: Request) -> list[GeneratedIm
         cfg_scale=body.cfg_scale,
         seed=body.seed,
     )
-    try:
+    with image_errors():
         return await _generate(wanted, request)
+
+
+@contextmanager
+def image_errors() -> Iterator[None]:
+    """Raises the service's errors as OpenAIErrors."""
+    try:
+        yield
     except (LocalModelNotFoundError, RuntimeNotFoundError) as error:
         raise OpenAIError(404, str(error), code="model_not_found") from error
     except LocalModelChoiceError as error:

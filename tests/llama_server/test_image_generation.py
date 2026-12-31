@@ -1,6 +1,7 @@
 """`POST /v1/images/generations`, how it takes turns on the GPU with chat
-models, and `POST /chat/images`, which keeps the images in a conversation. `sd-cli` is `FAKE_CLI`, which does what its "model" file says, and
-llama-server is `FAKE_SERVER`."""
+models, `POST /chat/images`, which keeps the images in a conversation, and the
+tool a chat model makes them with. `sd-cli` is `FAKE_CLI`, which does what its
+"model" file says, and llama-server is `FAKE_SERVER`."""
 
 from __future__ import annotations
 
@@ -19,8 +20,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+import routes.chat_router as chat_router
 import routes.image_router as image_router
 import routes.inference_router as inference_router
+import services.chat_tools as tools_module
 import services.conversations as conversations_module
 import services.image_generation as images_module
 import services.saved_images as saved_images_module
@@ -60,7 +63,7 @@ IMAGE_REPO = "leejet/Z-Image-Turbo-GGUF"
 SD_RUNTIME = "sd-master-1352-400a530-bin-win-vulkan-x64"
 CARD = "AMD Radeon RX 9070 XT"
 
-FAKE_CLI = r'''
+FAKE_CLI = r"""
 import json, os, sys, time
 
 args = sys.argv[1:]
@@ -83,7 +86,7 @@ if "fail" in behaviour:
 for index in range(behaviour.get("makes", int(value("--batch-count")))):
     with open(value("--output") % index, "wb") as image:
         image.write(b"\x89PNG image %d" % index)
-'''
+"""
 
 
 class FakeSdRuntimes:
@@ -150,9 +153,7 @@ def image_library(tmp_path: Path) -> FakeImageLibrary:
 
 @pytest.fixture
 def sd_runtimes(tmp_path: Path) -> FakeSdRuntimes:
-    return FakeSdRuntimes(
-        LaunchableRuntime(id=SD_RUNTIME, directory=tmp_path, backend="vulkan", gpu_device="Vulkan0")
-    )
+    return FakeSdRuntimes(LaunchableRuntime(id=SD_RUNTIME, directory=tmp_path, backend="vulkan", gpu_device="Vulkan0"))
 
 
 @pytest.fixture
@@ -181,6 +182,8 @@ def images(
 @pytest.fixture
 def api(images: ImageGenerationService, service: LlamaServerService, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(image_router, "service", images)
+    monkeypatch.setattr(chat_router, "image_service", images)
+    monkeypatch.setattr(tools_module, "image_service", images)
     monkeypatch.setattr(inference_router, "servers", service)
     monkeypatch.setattr(inference_router, "proxy", local_proxy())
     monkeypatch.delenv("LOCALAI_API_KEY", raising=False)
@@ -342,7 +345,9 @@ def test_errors_are_in_openais_format(
     assert post().status_code == 401
 
 
-def test_fewer_images_than_asked_for_is_an_error(images: ImageGenerationService, image_library: FakeImageLibrary) -> None:
+def test_fewer_images_than_asked_for_is_an_error(
+    images: ImageGenerationService, image_library: FakeImageLibrary
+) -> None:
     image_library.add(makes=1)
     with pytest.raises(ImageGenerationError, match=r"made 1 of 2 images.*\.log"):
         images.generate(ImageRequest("a cat", count=2), threading.Event())
@@ -884,3 +889,301 @@ def test_only_kept_images_are_given_and_only_with_the_key(
     saved_images.path(image["id"]).unlink()
     response = api.get(image["url"], headers={"Authorization": "Bearer app-secret"})
     assert (response.status_code, "gone" in response.json()["detail"]) == (404, True)
+
+
+# Made by a chat model, with its tool
+
+
+def draws(*calls: dict[str, Any], say: str = "") -> dict[str, Any]:
+    """A round in which the model asks for images."""
+    return {"say": say, "calls": [("generate_image", json.dumps(call)) for call in calls]}
+
+
+FOX = {"prompts": ["A red fox in the snow"]}
+
+
+def chat(api: TestClient, content: str = "Draw a fox", **fields: Any) -> httpx.Response:
+    return api.post("/chat", json={"content": content, **fields})
+
+
+def chat_requests(model: Path) -> list[dict[str, Any]]:
+    lines = Path(f"{model}.requests.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line["body"]) for line in map(json.loads, lines) if line["path"] == "/v1/chat/completions"]
+
+
+def kept(api: TestClient, conversation_id: str) -> list[dict[str, Any]]:
+    return api.get(f"/conversations/{conversation_id}").json()["messages"]
+
+
+def chunks(text: str) -> list[dict[str, Any]]:
+    return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+
+
+def test_a_chat_model_makes_an_image_which_ends_the_reply(
+    api: TestClient,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    hardware: FakeHardware,
+) -> None:
+    chat_model = library.add(
+        reply="Noted", tool_rounds=[draws({"prompts": FOX["prompts"] * 2, "wide": True}, say="Sure.")]
+    )
+    model = image_library.add()
+    free_once_stopped(hardware, service, taken=3, freed=15)
+    server = running(service)
+    response = chat(api, image_model=f"{IMAGE_REPO}:Q4_K")
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    (run,) = runs(model)
+    assert (run["prompt"], value(run, "--width"), value(run, "--height")) == (FOX["prompts"][0], "1216", "832")
+    assert value(run, "--batch-count") == "2"
+    assert set(image_library.asked) == {(IMAGE_REPO, "Q4_K")}
+    # It isn't loaded again just to say that the image is there.
+    assert service.get(server.id).status == "paused"
+    (sent,) = chat_requests(chat_model)
+    assert "image_model" not in sent
+
+    # Nothing a client of OpenAI's API would take for a call of its own to run.
+    (choice,) = body["choices"]
+    assert (choice["finish_reason"], choice["message"]) == ("stop", {"role": "assistant", "content": "Sure."})
+    (call,) = body["tool_calls"]
+    assert (call["name"], call["result"], call["failed"]) == (
+        "generate_image",
+        "2 images were made and shown to the user.",
+        False,
+    )
+    assert [(image["width"], image["height"]) for image in body["images"]] == [(1216, 832)] * 2
+    assert api.get(body["images"][1]["url"]).content == b"\x89PNG image 1"
+
+    conversation_id = body["conversation_id"]
+    question, asked, answer = kept(api, conversation_id)
+    assert (question["content"], question["images"]) == ("Draw a fox", [])
+    assert (asked["content"], asked["tool_calls"], asked["images"]) == ("Sure.", [call], [])
+    assert (asked["model"], answer["model"]) == (server.model_name, f"{IMAGE_REPO}:Q4_K")
+    assert answer["images"] == body["images"]
+    assert answer["content"] == '[Generated 2 images: "A red fox in the snow"]'
+    assert api.get(f"/conversations/{conversation_id}").json()["model"] == server.model_name
+
+    # The next message loads the chat model again, and tells it what was made.
+    assert chat(api, "Thanks", conversation_id=conversation_id, tools=[]).status_code == 200
+    roles = [message["role"] for message in chat_requests(chat_model)[-1]["messages"]]
+    assert roles == ["user", "assistant", "tool", "assistant", "user"]
+
+
+def test_a_streamed_reply_ends_with_its_images(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary, image_library: FakeImageLibrary
+) -> None:
+    library.add(tool_rounds=[draws(FOX, say="Sure.")])
+    image_library.add()
+    running(service)
+    response = chat(api, stream=True, stream_options={"include_usage": True})
+    assert response.status_code == 200, response.text
+    said, started, done, end, usage = chunks(response.text)
+    assert said["choices"][0]["delta"]["content"].strip() == "Sure."
+    assert (started["tool_call"]["result"], done["tool_call"]["result"]) == (
+        None,
+        "The image was made and shown to the user.",
+    )
+    assert (end["choices"][0]["finish_reason"], len(end["images"])) == ("stop", 1)
+    assert (usage["choices"], usage["usage"]["completion_tokens"]) == ([], 1)
+    assert response.text.endswith("data: [DONE]\n\n")
+    assert api.get(end["images"][0]["url"]).status_code == 200
+    _, asked, answer = kept(api, response.headers["conversation-id"])
+    assert (asked["tool_calls"], answer["images"]) == ([done["tool_call"]], end["images"])
+
+
+def test_the_image_tool_is_offered_only_with_a_model_to_make_them(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary, image_library: FakeImageLibrary
+) -> None:
+    chat_model = library.add(tool_rounds=[])
+    running(service)
+
+    def offered(**fields: Any) -> list[str]:
+        assert chat(api, "Hi", **fields).status_code == 200
+        return [tool["function"]["name"] for tool in chat_requests(chat_model)[-1].get("tools", [])]
+
+    assert offered() == ["current_time"]
+    # One that's named has to be there, unless the tool isn't wanted.
+    refused = chat(api, "Hi", image_model=IMAGE_REPO)
+    assert (refused.status_code, refused.json()["error"]["code"]) == (404, "model_not_found")
+    assert offered(image_model=IMAGE_REPO, tools=["current_time"]) == ["current_time"]
+    assert chat(api, "Hi", image_model="a/b/c").status_code == 422
+    image_library.add()
+    assert offered() == ["current_time", "generate_image"]
+    assert offered(tools=["generate_image"]) == ["generate_image"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_model_is_told_when_the_image_fails(
+    api: TestClient,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    hardware: FakeHardware,
+    stream: bool,
+) -> None:
+    chat_model = library.add(
+        reply="Sorry", tool_rounds=[draws({"prompts": ["a"] * 5}), draws({"prompts": [" "]}), draws(FOX)]
+    )
+    model = image_library.add(fail="out of memory")
+    free_once_stopped(hardware, service, taken=3, freed=15)
+    running(service)
+    response = chat(api, stream=stream)
+    assert response.status_code == 200, response.text
+    *rounds, answer = kept(api, response.headers["conversation-id"])[1:]
+    results = [call["result"] for message in rounds for call in message["tool_calls"]]
+    assert [message["images"] for message in rounds] == [[]] * 3
+    assert "prompts: List should have at most 4 items" in results[0]
+    assert results[1:] == ["Error: the prompt is empty.", "Error: sd-cli failed (exit code 1): out of memory"]
+    assert (answer["content"].strip(), answer["images"]) == ("Sorry", [])
+    # It was paused for the image, and loaded again to say so.
+    assert (len(runs(model)), len(chat_requests(chat_model))) == (1, 4)
+    assert image_files() == []
+
+
+def test_different_images_in_one_call(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary, image_library: FakeImageLibrary
+) -> None:
+    library.add(tool_rounds=[draws({"prompts": ["A poodle", "A beagle", "A poodle"]})])
+    model = image_library.add()
+    running(service)
+    body = chat(api).json()
+    # Those that are alike are made together.
+    assert [(run["prompt"], value(run, "--batch-count")) for run in runs(model)] == [
+        ("A poodle", "2"),
+        ("A beagle", "1"),
+    ]
+    assert len(body["images"]) == 3
+    assert kept(api, body["conversation_id"])[-1]["content"] == '[Generated 3 images: "A poodle; A beagle"]'
+
+
+@pytest.mark.parametrize(
+    ("shape", "size"),
+    [
+        ({"tall": True}, ("832", "1216")),
+        ({"wide": False}, ("1024", "1024")),
+        ({"wide": True, "tall": True}, ("1024", "1024")),
+    ],
+)
+def test_the_shape_of_an_image(
+    api: TestClient,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    shape: dict[str, bool],
+    size: tuple[str, str],
+) -> None:
+    library.add(tool_rounds=[draws({**FOX, **shape})])
+    model = image_library.add()
+    running(service)
+    assert chat(api).status_code == 200
+    (run,) = runs(model)
+    assert (value(run, "--width"), value(run, "--height")) == size
+
+
+def test_the_images_made_before_one_failed_are_kept(
+    api: TestClient,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    images: ImageGenerationService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library.add(tool_rounds=[draws({"prompts": ["A poodle", "A beagle"]})])
+    image_library.add()
+    running(service)
+    generate = images.generate
+
+    def fails_on_the_beagle(request: ImageRequest, cancelled: threading.Event) -> list[Any]:
+        if request.prompt == "A beagle":
+            raise ImageGenerationError("out of memory")
+        return generate(request, cancelled)
+
+    monkeypatch.setattr(images, "generate", fails_on_the_beagle)
+    body = chat(api).json()
+    (call,) = body["tool_calls"]
+    assert (call["failed"], call["result"]) == (True, "Error: only 1 of 2 images were made. out of memory")
+    assert (len(body["images"]), len(image_files())) == (1, 1)
+
+
+def test_an_image_waits_until_the_other_tools_are_used(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary, image_library: FakeImageLibrary
+) -> None:
+    both = {"say": "", "calls": [*draws(FOX)["calls"], ("current_time", "{}")]}
+    library.add(tool_rounds=[both, draws(FOX)])
+    model = image_library.add()
+    running(service)
+    body = chat(api).json()
+    early, time_told, made = body["tool_calls"]
+    assert early["failed"] and "call it by itself" in early["result"]
+    assert not time_told["failed"] and not made["failed"]
+    assert (len(runs(model)), len(body["images"])) == (1, 1)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_client_that_leaves_stops_the_image_a_chat_model_makes(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary, image_library: FakeImageLibrary, stream: bool
+) -> None:
+    library.add(tool_rounds=[draws(FOX, say="Sure.")])
+    model = image_library.add(seconds=60)
+    running(service)
+    with app_served() as url, httpx.Client(trust_env=False, timeout=httpx.Timeout(10, read=2)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            client.post(f"{url}/chat", json={"content": "Draw a fox", "stream": stream})
+        until(lambda: not conversations_module.conversation_store._busy)
+        (run,) = runs(model)
+        until(lambda: not psutil.pid_exists(run["pid"]))
+    conversations = api.get("/conversations").json()
+    assert len(conversations) == stream
+    if stream:
+        # What the client had seen.
+        _, answer = kept(api, conversations[0]["id"])
+        assert (answer["content"].strip(), answer["finish_reason"]) == ("Sure.", "stopped")
+
+
+def test_images_made_before_the_client_left_are_kept(
+    api: TestClient, service: LlamaServerService, library: FakeLibrary, image_library: FakeImageLibrary
+) -> None:
+    library.add(tool_rounds=[draws(FOX, {"prompts": ["A blue fox"]})])
+    model = image_library.add()
+    running(service)
+    with app_served() as url, httpx.Client(trust_env=False, timeout=10) as client:
+        with client.stream("POST", f"{url}/chat", json={"content": "Draw two", "stream": True}) as response:
+            conversation_id = response.headers["conversation-id"]
+            lines = (line for line in response.iter_lines() if '"tool_call"' in line)
+            next(lines)
+            # The second one takes a minute.
+            until(lambda: len(runs(model)) == 1)
+            image_library.add(seconds=60)
+            next(lines)
+            until(lambda: len(runs(model)) == 2)
+        until(lambda: conversation_id not in conversations_module.conversation_store._busy)
+    _, asked, answer = kept(api, conversation_id)
+    assert [json.loads(call["arguments"]) for call in asked["tool_calls"]] == [FOX]
+    assert answer["content"] == '[Generated an image: "A red fox in the snow"]'
+    assert len(answer["images"]) == len(image_files()) == 1
+
+
+def test_an_image_that_cant_be_saved_is_an_error(
+    api: TestClient,
+    service: LlamaServerService,
+    library: FakeLibrary,
+    image_library: FakeImageLibrary,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    library.add(tool_rounds=[draws(FOX)])
+    image_library.add()
+    running(service)
+
+    def disk_full(*_: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(SavedImages, "write", disk_full)
+    response = chat(api)
+    assert (response.status_code, response.json()["error"]["code"]) == (500, "image_not_saved")
+    response = chat(api, stream=True)
+    assert chunks(response.text)[-1]["error"]["code"] == "image_not_saved"
+    assert "[DONE]" not in response.text
+    assert api.get("/conversations").json() == []

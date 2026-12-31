@@ -23,7 +23,8 @@ class ToolInfo(BaseModel):
 
 @router.get("")
 async def list_tools() -> list[ToolInfo]:
-    """The tools, as the chat model is told about them."""
+    """The tools, as the chat model is told about them. `generate_image` is only
+    offered to it when there's an image model to use."""
     return [
         ToolInfo(name=tool.name, description=tool.description, parameters=tool.parameters()) for tool in TOOLS.values()
     ]
